@@ -17,7 +17,10 @@ namespace RDAStageVisuals
 class StageRenderer
 {
   public:
-    bool decorativeEffects=true;
+    bool decorativeEffects = true;
+    int qualityTier = 3; // 0=Ultra Low, 1=Low, 2=Medium, 3=High, 4=Ultra High
+    bool lightingEffects = true;
+    bool postEffects = true;
     bool Load(const std::filesystem::path &artRoot)
     {
         Unload();
@@ -58,6 +61,46 @@ class StageRenderer
     StageRenderer &operator=(const StageRenderer &) = delete;
 
     // dt em segundos. Pausa e finalização não avançam os ecossistemas.
+    void UpdateMenuBackdrop(float dt)
+    {
+        if (!std::isfinite(dt) || dt <= 0)
+            return;
+        const float ms = std::min(dt * 1000.0f, 100.0f);
+        caisTime += ms;
+        skyOffset = std::sin(caisTime * 0.00035f) * 2.5f;
+    }
+
+    void DrawMenuBackdrop() const
+    {
+        Rect(0, 0, 640, 360, 0x040d20);
+        Background("cais/background", 13);
+        const float moonX = 430 + std::round(skyOffset);
+        if (qualityTier >= 2 && lightingEffects)
+        {
+            DrawStars(caisTime, 18, 0x9fd8ff);
+            Glow(moonX, 96, 78.0f, 0x8bd4f2, 0.14f);
+        }
+        Sprite("cais/moon", moonX, 96);
+        if (qualityTier >= 1)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                auto t = T("cais/water-" + std::to_string(i));
+                float offset = std::round(std::sin(caisTime / (3100 + i * 900) + i) * (2 + i));
+                if (t.id)
+                    DrawTexturePro(t, Rectangle{offset, 0, 512, 14}, Rectangle{64, float(209 + i * 15), 512, 14},
+                                   Vector2{0, 0}, 0, C(0xffffff, 0.16f + (1 + std::sin(caisTime / 2400 + i)) * 0.035f));
+            }
+            for (int i = 0; i < 12; ++i)
+                Rect(moonX + std::sin(caisTime / 2400 + i * 2.4f) * (4 + i * 0.65f), 206 + i * 4.5f, 5 + i * 1.8f, 1,
+                     0xb5e5ee, 0.06f + (1 + std::sin(caisTime / 1700 + i)) * 0.055f);
+        }
+        if (qualityTier >= 3 && decorativeEffects)
+        {
+            DrawCaisMistAndEmbers(caisTime, qualityTier >= 4);
+        }
+    }
+
     void Update(float dt, const RDA::WorldSnapshot &snapshot)
     {
         if (!std::isfinite(dt) || dt <= 0 || snapshot.paused)
@@ -69,6 +112,14 @@ class StageRenderer
         const float ms = std::min(dt * 1000.0f, 100.0f);
         if (snapshot.visualFinisher.active)
             return;
+        if (qualityTier == 0 || !decorativeEffects)
+        {
+            // Keep minimal stage clock for subtle lighting/water if lighting enabled, skip heavy critters on Ultra Low
+            caisTime += ms;
+            kitchenTime += ms;
+            farmTime += ms;
+            return;
+        }
         if (snapshot.stage == RDA::StageId::CaisDaCidade)
         {
             UpdateCais(ms, snapshot.fighters[0].x, snapshot.fighters[1].x);
@@ -110,6 +161,29 @@ class StageRenderer
         else
             DrawFarmFront(s);
     }
+    void DrawStagePostFX(const RDA::WorldSnapshot &s) const
+    {
+        if (!postEffects || qualityTier < 3)
+            return;
+        const float strength = qualityTier >= 4 ? 1.0f : 0.65f;
+        // Gentle cinematic edge vignette keeping center arena and top HUD crisp
+        const unsigned tint = s.stage == RDA::StageId::CaisDaCidade   ? 0x051326
+                              : s.stage == RDA::StageId::CozinhaMacabra ? 0x160a06
+                                                                        : 0x1e180c;
+        const float edgeAlpha = s.stage == RDA::StageId::Sitio ? 0.09f * strength : 0.16f * strength;
+        Rect(0, 54, 14, 306, tint, edgeAlpha);
+        Rect(626, 54, 14, 306, tint, edgeAlpha);
+        Rect(0, 340, 640, 20, tint, edgeAlpha * 1.25f);
+        if (qualityTier >= 4)
+        {
+            // Subtle warm/cool atmospheric color wash harmonizing fighters into the arena
+            const unsigned wash = s.stage == RDA::StageId::CaisDaCidade   ? 0x1a6a9c
+                                  : s.stage == RDA::StageId::CozinhaMacabra ? 0xa85e24
+                                                                            : 0xffd78c;
+            Rect(0, 54, 640, 306, wash, s.stage == RDA::StageId::Sitio ? 0.028f : 0.032f);
+        }
+    }
+
     void DrawOverlay(const RDA::WorldSnapshot &s) const
     {
         const auto &v = s.visualFinisher;
@@ -233,6 +307,10 @@ class StageRenderer
     static void Ellipse(float x, float y, float w, float h, unsigned color, float alpha = 1)
     {
         DrawEllipse(int(std::round(x)), int(std::round(y)), w * 0.5f, h * 0.5f, C(color, alpha));
+    }
+    static void Glow(float x, float y, float radius, unsigned color, float alpha)
+    {
+        DrawCircleGradient(int(std::round(x)), int(std::round(y)), radius, C(color, alpha), C(color, 0.0f));
     }
     static void Ring(float x, float y, float w, float h, unsigned color, float alpha = 1)
     {
@@ -647,30 +725,82 @@ class StageRenderer
         }
     }
 
+    void DrawStars(float timeMs, int count, unsigned color) const
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            const float sx = std::fmod(i * 97.3f + 23.0f, 620.0f) + 10.0f;
+            const float sy = 58.0f + std::fmod(i * 41.7f + 7.0f, 92.0f);
+            const float twinkle = 0.28f + 0.55f * (0.5f + 0.5f * std::sin(timeMs * 0.0022f + i * 1.9f));
+            Rect(sx, sy, (i % 4 == 0) ? 2.0f : 1.0f, 1.0f, color, twinkle * 0.55f);
+        }
+    }
+
+    void DrawCaisMistAndEmbers(float timeMs, bool ultra) const
+    {
+        const int mistCount = ultra ? 7 : 4;
+        for (int i = 0; i < mistCount; ++i)
+        {
+            const float span = 760.0f;
+            const float mx = std::fmod(timeMs * (0.008f + (i % 3) * 0.003f) + i * 118.0f, span) - 60.0f;
+            const float my = 246.0f + (i % 3) * 14.0f + std::sin(timeMs * 0.0011f + i) * 3.0f;
+            Ellipse(mx, my, 120.0f + (i % 3) * 34.0f, 12.0f + (i % 2) * 5.0f, 0x8cd5eb, ultra ? 0.048f : 0.032f);
+        }
+        if (ultra)
+        {
+            // Floating sea-spray / harbor light motes
+            for (int i = 0; i < 14; ++i)
+            {
+                const float p = std::fmod(timeMs * 0.00018f + i * 0.071f, 1.0f);
+                const float ex = std::fmod(i * 53.0f + std::sin(timeMs * 0.001f + i * 2.1f) * 18.0f + 640.0f, 640.0f);
+                const float ey = 310.0f - p * 115.0f;
+                const float alpha = std::sin(p * Pi) * 0.42f;
+                Rect(ex, ey, 1.5f, 1.5f, (i % 3 == 0) ? 0xffe49c : 0xa5e8ff, alpha);
+            }
+        }
+    }
+
     void DrawCaisBack(const RDA::WorldSnapshot &s) const
     {
         Rect(0, 0, 640, 360, 0x040d20);
         Background("cais/background", 13);
-        float moonX = 430 + std::round(skyOffset);
-        Ellipse(moonX, 96, 96, 96, 0xa9daf1, 0.008f);
-        Ellipse(moonX, 96, 80, 80, 0xa9daf1, 0.012f);
-        Ellipse(moonX, 96, 66, 66, 0xa9daf1, 0.018f);
-        if (!s.visualFinisher.active && caisEvent == 0)
+        const float moonX = 430 + std::round(skyOffset);
+        if (qualityTier >= 2 && lightingEffects)
+        {
+            DrawStars(caisTime, qualityTier >= 4 ? 24 : 14, 0xb8e6ff);
+            if (qualityTier >= 4)
+            {
+                // Volumetric diagonal moonlight shafts
+                DrawTriangle(Vector2{moonX - 18, 96}, Vector2{moonX - 190, 310}, Vector2{moonX - 40, 310}, C(0x9ce2ff, 0.024f));
+                DrawTriangle(Vector2{moonX + 12, 96}, Vector2{moonX - 65, 310}, Vector2{moonX + 115, 310}, C(0x9ce2ff, 0.020f));
+            }
+            Glow(moonX, 96, qualityTier >= 4 ? 92.0f : (qualityTier >= 3 ? 76.0f : 56.0f), 0x8cd5f2,
+                 qualityTier >= 4 ? 0.16f : (qualityTier >= 3 ? 0.13f : 0.09f));
+        }
+        else
+        {
+            Glow(moonX, 96, 48.0f, 0xa9daf1, 0.06f);
+        }
+        if (!s.visualFinisher.active && decorativeEffects && qualityTier >= 1 && caisEvent == 0)
             Actor("cais/ufo", ufo);
         Sprite("cais/moon", moonX, 96);
-        if (!s.visualFinisher.active)
+        if (!s.visualFinisher.active && decorativeEffects && qualityTier >= 1)
             Actor("cais/witch", witch);
-        for (int i = 0; i < 3; ++i)
+        if (qualityTier >= 1)
         {
-            auto t = T("cais/water-" + std::to_string(i));
-            float offset = std::round(std::sin(caisTime / (3100 + i * 900) + i) * (2 + i));
-            if (t.id)
-                DrawTexturePro(t, Rectangle{offset, 0, 512, 14}, Rectangle{64, float(209 + i * 15), 512, 14},
-                               Vector2{0, 0}, 0, C(0xffffff, 0.16f + (1 + std::sin(caisTime / 2400 + i)) * 0.035f));
+            for (int i = 0; i < 3; ++i)
+            {
+                auto t = T("cais/water-" + std::to_string(i));
+                float offset = std::round(std::sin(caisTime / (3100 + i * 900) + i) * (2 + i));
+                if (t.id)
+                    DrawTexturePro(t, Rectangle{offset, 0, 512, 14}, Rectangle{64, float(209 + i * 15), 512, 14},
+                                   Vector2{0, 0}, 0, C(0xffffff, 0.16f + (1 + std::sin(caisTime / 2400 + i)) * 0.035f));
+            }
+            const int glints = qualityTier >= 4 ? 18 : 12;
+            for (int i = 0; i < glints; ++i)
+                Rect(moonX + std::sin(caisTime / 2400 + i * 2.4f) * (4 + i * 0.65f), 205 + i * 3.4f, 5 + i * 1.4f, 1,
+                     0xb5e5ee, 0.06f + (1 + std::sin(caisTime / 1700 + i)) * (qualityTier >= 3 ? 0.075f : 0.055f));
         }
-        for (int i = 0; i < 12; ++i)
-            Rect(moonX + std::sin(caisTime / 2400 + i * 2.4f) * (4 + i * 0.65f), 206 + i * 4.5f, 5 + i * 1.8f, 1,
-                 0xb5e5ee, 0.06f + (1 + std::sin(caisTime / 1700 + i)) * 0.055f);
         const auto &f = s.visualFinisher;
         if (f.active)
         {
@@ -680,7 +810,7 @@ class StageRenderer
             Rect(0, 0, 640, 360, 0x081021, std::min(1.0f, f.frame / 24.0f) * 0.1f);
             Rect(0, 0, 640, 360, 0x080016, 0.2f + (f.frame >= 112 ? 0.12f : 0));
         }
-        else
+        else if (decorativeEffects && qualityTier >= 1)
         {
             Actor("cais/ship", ship, 1, true);
             if (monster.visible)
@@ -737,6 +867,21 @@ class StageRenderer
                          impactStrength * 0.75f);
                 }
         }
+        if (!f.active && lightingEffects && qualityTier >= 3)
+        {
+            // Warm dockside lamp light pools and wet-dock sheen (smooth radial gradients)
+            const float pulse = 0.85f + 0.15f * std::sin(caisTime * 0.003f);
+            Glow(112, 304, 64.0f, 0xffca7a, 0.09f * pulse);
+            Glow(528, 304, 64.0f, 0xffca7a, 0.09f * pulse);
+            if (qualityTier >= 4)
+            {
+                Glow(320, 310, 130.0f, 0x62c4eb, 0.07f);
+            }
+        }
+        if (!f.active && decorativeEffects && qualityTier >= 3)
+        {
+            DrawCaisMistAndEmbers(caisTime, qualityTier >= 4);
+        }
     }
     void DrawCaisFront(const RDA::WorldSnapshot &s) const
     {
@@ -776,6 +921,24 @@ class StageRenderer
         bool active = s.visualFinisher.active;
         int f = s.visualFinisher.frame;
         bool cooking = active && f >= 108;
+        if (lightingEffects && qualityTier >= 2)
+        {
+            const float flicker = 0.85f + 0.15f * std::sin(kitchenTime * 0.0085f) * std::cos(kitchenTime * 0.0037f);
+            // Smooth radial cauldron alchemy glow & warm hearth ambient lighting
+            Glow(442, 156, qualityTier >= 4 ? 76.0f : 62.0f, cooking ? 0xffa84c : 0x6ce37c,
+                 (qualityTier >= 4 ? 0.18f : 0.13f) * flicker);
+            Glow(140, 144, 72.0f, 0xffa852, 0.11f * flicker);
+            if (qualityTier >= 3)
+            {
+                Glow(260, 306, 120.0f, 0xffb366, 0.075f * flicker);
+                Glow(442, 302, 86.0f, 0x72e085, 0.08f * flicker);
+            }
+            if (qualityTier >= 4)
+            {
+                DrawTriangle(Vector2{140, 56}, Vector2{60, 308}, Vector2{240, 308}, C(0xffc980, 0.025f * flicker));
+                DrawTriangle(Vector2{442, 152}, Vector2{360, 54}, Vector2{524, 54}, C(0x88f29e, 0.028f * flicker));
+            }
+        }
         Sprite("kitchen/witch", 408, 163, 4, active && f > 0 ? (f / 6) % 4 : int(kitchenTime / 220) % 4);
         if (cooking)
         {
@@ -789,14 +952,36 @@ class StageRenderer
                      i % 2 ? 0x7d5330 : 0xa5743f, (1 - p) * 0.9f);
             }
         }
-        for (int i = 0; i < 6; ++i)
+        if (qualityTier >= 1 || cooking)
         {
-            float clock = active && f > 0 ? f * 16.0f : kitchenTime, boil = cooking ? 1.6f : 1;
-            float p = std::fmod(clock + i * 430, 2600.0f) / 2600;
-            Rect(443 + std::sin(p * 6 + i) * 7 * boil, 148 - p * 30 * boil, 2 + std::floor(p * 4),
-                 3 + std::floor(p * 5), cooking ? 0xd9d2c3 : 0xa8bf78, (1 - p) * (cooking ? 0.5f : 0.28f));
+            const int steamCount = qualityTier >= 4 ? 10 : 6;
+            for (int i = 0; i < steamCount; ++i)
+            {
+                float clock = active && f > 0 ? f * 16.0f : kitchenTime, boil = cooking ? 1.6f : 1;
+                float p = std::fmod(clock + i * 430, 2600.0f) / 2600;
+                Rect(443 + std::sin(p * 6 + i) * 7 * boil, 148 - p * 34 * boil, 2 + std::floor(p * 4),
+                     3 + std::floor(p * 5), cooking ? 0xd9d2c3 : 0xa8bf78, (1 - p) * (cooking ? 0.5f : 0.28f));
+            }
         }
-        if (!cooking)
+        if (decorativeEffects && qualityTier >= 3)
+        {
+            // Rising alchemy embers & illuminated kitchen dust motes
+            const int embers = qualityTier >= 4 ? 14 : 8;
+            for (int i = 0; i < embers; ++i)
+            {
+                const float p = std::fmod(kitchenTime * 0.00035f + i * 0.13f, 1.0f);
+                const float ex = 420.0f + std::fmod(i * 19.0f, 48.0f) + std::sin(kitchenTime * 0.003f + i) * 8.0f;
+                const float ey = 152.0f - p * 74.0f;
+                Rect(ex, ey, 2, 2, (i % 2 == 0) ? 0x9cf794 : 0xffbe66, std::sin(p * Pi) * 0.65f);
+            }
+            for (int i = 0; i < 10; ++i)
+            {
+                const float dx = std::fmod(i * 67.0f + kitchenTime * 0.004f, 620.0f) + 10.0f;
+                const float dy = 86.0f + std::fmod(i * 39.0f, 190.0f) + std::sin(kitchenTime * 0.0014f + i) * 6.0f;
+                Rect(dx, dy, 1.5f, 1.5f, 0xffe6b8, 0.28f);
+            }
+        }
+        if (!cooking && decorativeEffects && qualityTier >= 1)
         {
             for (const auto &a : bats)
                 if (a.active && a.age >= 0)
@@ -832,6 +1017,22 @@ class StageRenderer
     void DrawFarmBack(const RDA::WorldSnapshot &s) const
     {
         Background("sitio/background");
+        if (lightingEffects && qualityTier >= 2)
+        {
+            // Daytime golden sun glow and warm yard bounce lighting
+            const float sunPulse = 0.92f + 0.08f * std::sin(farmTime * 0.0018f);
+            Glow(540, 68, qualityTier >= 4 ? 118.0f : 86.0f, 0xfff0b8, (qualityTier >= 4 ? 0.22f : 0.15f) * sunPulse);
+            Glow(327, 304, 130.0f, 0xffe09a, 0.065f * sunPulse);
+            if (qualityTier >= 3)
+            {
+                // Soft sunlit diagonal shafts across the daytime yard
+                DrawTriangle(Vector2{555, 54}, Vector2{280, 314}, Vector2{445, 314}, C(0xfff2c2, (qualityTier >= 4 ? 0.038f : 0.026f) * sunPulse));
+                if (qualityTier >= 4)
+                {
+                    DrawTriangle(Vector2{590, 54}, Vector2{425, 314}, Vector2{575, 314}, C(0xfff2c2, 0.032f * sunPulse));
+                }
+            }
+        }
         const auto &v = s.visualFinisher;
         if (v.active && v.doors > 0)
             Rect(271, 129, 113, 87, 0x120c08);
@@ -840,7 +1041,8 @@ class StageRenderer
     }
     void DrawFarmAmbience() const
     {
-        if(!decorativeEffects)return;
+        if (!decorativeEffects || qualityTier == 0)
+            return;
         for (const auto &egg : eggs)
             if (egg.active)
             {
@@ -865,6 +1067,21 @@ class StageRenderer
                 Rect((animals[4].x + animals[5].x) * 0.5f + std::sin(i * 2 + p * 5) * 13, animals[4].y - 3 - p * 12, 3,
                      2, 0xffd18a, (1 - p) * 0.65f);
             }
+        if (qualityTier >= 3)
+        {
+            // Sunlit floating pollen & warm dust motes drifting across the daytime yard
+            const int motes = qualityTier >= 4 ? 18 : 11;
+            for (int i = 0; i < motes; ++i)
+            {
+                const float t = farmTime * 0.0009f + i * 2.31f;
+                const float fx = std::fmod(i * 59.0f + std::sin(t * 0.65f) * 32.0f + farmTime * 0.005f + 640.0f, 620.0f) + 10.0f;
+                const float fy = 112.0f + std::fmod(i * 29.0f, 172.0f) + std::cos(t * 1.1f) * 8.0f;
+                const float shimmer = 0.30f + 0.55f * (0.5f + 0.5f * std::sin(t * 2.1f + i));
+                if (lightingEffects)
+                    Glow(fx, fy, 4.5f, 0xfff4bd, shimmer * 0.22f);
+                Rect(fx - 0.5f, fy - 0.5f, 1.5f, 1.5f, 0xfff9d6, shimmer * 0.72f);
+            }
+        }
     }
     void DrawFarmFront(const RDA::WorldSnapshot &s) const
     {
