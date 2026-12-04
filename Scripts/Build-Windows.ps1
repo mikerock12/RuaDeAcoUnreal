@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Compila o prototipo jogavel Win64 (C++ / raylib) do Rua de Aco Unreal.
@@ -13,7 +13,7 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "0.4.1"
+    [string]$Version = "0.5.0"
 )
 
 $ErrorActionPreference = "Stop"

@@ -6,6 +6,7 @@
 #endif
 #include "CanonicalPresentation.h"
 #include "RDAStageVisuals.h"
+#include "RDACharacterFX.h"
 #include "RDAPlatformAssets.h"
 #include "GamePreferences.h"
 #include "MobileServices.h"
@@ -390,16 +391,24 @@ namespace
 	}
 
 	void DrawFighterOnStage(
+		int FighterIdx,
 		const FighterVisualBank& Bank,
 		const RDA::FighterDef& Def,
 		const RDA::FighterSnapshot& Snap,
+		const RDACharacterFX::FighterStatusTimers& Timers,
+		RDA::StageId Stage,
+		RDACharacterFX::CombatFXSystem& FX,
+		int WorldFrame,
+		int RenderScale,
+		const SLTPrefs::Values& Prefs,
 		bool DrawBoxes)
 	{
 		if (!Snap.visible) return;
-		const int StateFrame=Snap.poseStateFrame;
-		const char* MoveId=Snap.poseMoveId;
-		const bool Attacking=MoveId && MoveId[0];
-		DrawEllipse(static_cast<int>(Snap.x), RDA::kGroundY + 2, 26, 6, Color{0, 0, 0, 120});
+		const int StateFrame = Snap.poseStateFrame;
+		const char* MoveId = Snap.poseMoveId;
+		const bool Attacking = MoveId && MoveId[0];
+
+		RDACharacterFX::CombatFXSystem::DrawFighterShadow(Def, Snap, Stage, Prefs.quality, Prefs.lighting);
 
 		const SpriteSheet* SelectedSheet = &Bank.sheets[static_cast<size_t>(Snap.poseAnim)];
 		if (Attacking && Bank.animations.count(Snap.poseMoveAnimationKey)) SelectedSheet = &Bank.animations.at(Snap.poseMoveAnimationKey);
@@ -443,16 +452,45 @@ namespace
 			Frame = 0; for(int i=1;i<12;++i) if(StateFrame>=Starts[i]) Frame=i;
 			if (!Snap.poseMoveConnected && StateFrame>9) Frame=11;
 		}
+		const int ClampedFrame = std::clamp(Frame, 0, std::max(0, Sheet.frames - 1));
+		const float DrawX = Snap.x + Sheet.offsetX * Snap.facing;
+		const float DrawY = Snap.y + Sheet.offsetY;
+		const int SolePad = static_cast<int>(Sheet.sole);
 
-		if (Snap.cutBelowY >= 0) BeginScissorMode(0,0,RDA::kLogicalWidth,static_cast<int>(Snap.cutBelowY));
-		DrawSpriteSheet(Sheet, Snap.x + Sheet.offsetX * Snap.facing, Snap.y + Sheet.offsetY, Snap.facing, Frame, static_cast<int>(Sheet.sole), Snap.victimRotation, Snap.victimScale);
+		RDACharacterFX::CombatFXSystem::DrawFighterReflection(
+			Sheet.texture, Sheet.frameSize, ClampedFrame, Snap, DrawX, DrawY, SolePad, Stage, Prefs.quality, Prefs.lighting, RenderScale);
+
+		FX.RecordAfterimage(FighterIdx, WorldFrame, Def, Snap, Sheet.texture, Sheet.frameSize, ClampedFrame, SolePad, DrawX, DrawY, Prefs.trails, Prefs.quality);
+
+		const int Sc = std::max(1, RenderScale);
+		if (Snap.cutBelowY >= 0) BeginScissorMode(0, 0, RDA::kLogicalWidth * Sc, static_cast<int>(Snap.cutBelowY * Sc));
+		FX.DrawAfterimages(FighterIdx, Prefs.quality, Prefs.trails);
+		RDACharacterFX::CombatFXSystem::DrawFighterRimAndAura(
+			Sheet.texture, Sheet.frameSize, ClampedFrame, Def, Snap, DrawX, DrawY, SolePad, Stage, Prefs.quality, Prefs.lighting, WorldFrame);
+		DrawSpriteSheet(Sheet, DrawX, DrawY, Snap.facing, ClampedFrame, SolePad, Snap.victimRotation, Snap.victimScale);
 		if (Snap.cutBelowY >= 0) EndScissorMode();
+
+		RDACharacterFX::CombatFXSystem::DrawFighterStatusIndicators(Snap, Timers, Prefs.quality, WorldFrame);
+
 		for (const auto& Entry : Bank.effects)
 		{
 			const auto& E = Entry.first;
-			if (!Entry.second.id || std::strcmp(E.usage, "attached") != 0 || std::strcmp(E.move, MoveId) != 0 || StateFrame < E.from || StateFrame > E.to) continue;
-			const int Ef = std::min(E.frames - 1, std::max(0, StateFrame - E.from) / std::max(1, 60 / E.fps));
-			DrawTexturePro(Entry.second, Rectangle{static_cast<float>(Ef * E.size), 0, static_cast<float>(E.size * Snap.facing), static_cast<float>(E.size)}, Rectangle{Snap.x + E.x * Snap.facing, Snap.y + Sheet.sole + E.y, E.size * E.scale, E.size * E.scale}, Vector2{E.size * E.scale / 2, E.size * E.scale / 2}, 0, WHITE);
+			if (!Entry.second.id) continue;
+			if (std::strcmp(E.usage, "attached") == 0)
+			{
+				if (std::strcmp(E.move, MoveId) != 0 || StateFrame < E.from || StateFrame > E.to) continue;
+				const int Ef = std::min(E.frames - 1, std::max(0, StateFrame - E.from) / std::max(1, 60 / E.fps));
+				DrawTexturePro(Entry.second, Rectangle{static_cast<float>(Ef * E.size), 0, static_cast<float>(E.size * Snap.facing), static_cast<float>(E.size)}, Rectangle{Snap.x + E.x * Snap.facing, Snap.y + Sheet.sole + E.y, E.size * E.scale, E.size * E.scale}, Vector2{E.size * E.scale / 2, E.size * E.scale / 2}, 0, WHITE);
+			}
+			else if (std::strcmp(E.usage, "status") == 0 && Prefs.quality >= 1)
+			{
+				int remaining = 0;
+				if (std::strcmp(E.move, "bombaFumaca") == 0) remaining = Timers.damageReductionFrames;
+				else if (std::strcmp(E.move, "quebraLuz") == 0) remaining = Timers.offensiveDebuffFrames;
+				if (remaining <= 0) continue;
+				const int Ef = (remaining / std::max(1, 60 / E.fps)) % std::max(1, E.frames);
+				DrawTexturePro(Entry.second, Rectangle{static_cast<float>(Ef * E.size), 0, static_cast<float>(E.size * Snap.facing), static_cast<float>(E.size)}, Rectangle{Snap.x + E.x * Snap.facing, Snap.y + Sheet.sole + E.y, E.size * E.scale, E.size * E.scale}, Vector2{E.size * E.scale / 2, E.size * E.scale / 2}, 0, WHITE);
+			}
 		}
 
 		if (DrawBoxes)
@@ -472,20 +510,37 @@ namespace
 		}
 	}
 
+	struct TouchStickVisual
+	{
+		Vector2 offset{0.0f, 0.0f};
+		bool active = false;
+	};
+	TouchStickVisual gTouchStickVisual{};
+
 	void DrawTouchOverlay(bool bShowTouch, const RDA::InputFrame& ActiveInput)
 	{
 		if (!bShowTouch) return;
+		const float TSize = Preferences->value.touchSize;
+		const float TOpacity = Preferences->value.touchOpacity;
 		// Left radial D-pad in 640x360 logical space
-		const Vector2 Pad=Preferences->ControlPoint({72,294},640,360);
-        const int PadX=static_cast<int>(Pad.x),PadY=static_cast<int>(Pad.y);
-		DrawCircle(PadX, PadY, 42.0f*Preferences->value.touchSize, ColorAlpha(kPanel,Preferences->value.touchOpacity));
-		DrawCircleLines(PadX, PadY, 42.0f*Preferences->value.touchSize, ColorAlpha(kCyan,Preferences->value.touchOpacity));
-		DrawText("L", PadX - 32, PadY - 4, 8, ActiveInput.left ? kYellow : kMuted);
-		DrawText("R", PadX + 26, PadY - 4, 8, ActiveInput.right ? kYellow : kMuted);
-		DrawText("U", PadX - 3, PadY - 34, 8, ActiveInput.up ? kYellow : kMuted);
-		DrawText("D", PadX - 3, PadY + 26, 8, ActiveInput.down ? kYellow : kMuted);
+		const Vector2 Pad = Preferences->ControlPoint({72, 294}, 640, 360);
+		const int PadX = static_cast<int>(Pad.x), PadY = static_cast<int>(Pad.y);
+		const float OuterR = 44.0f * TSize;
+		DrawCircle(PadX, PadY, OuterR, ColorAlpha(kPanel, TOpacity));
+		DrawCircleLines(PadX, PadY, OuterR, ColorAlpha(kCyan, std::min(1.0f, TOpacity + 0.2f)));
+		DrawCircleLines(PadX, PadY, OuterR * 0.55f, ColorAlpha(kCyan, TOpacity * 0.35f));
+		DrawText("L", PadX - static_cast<int>(33 * TSize), PadY - 4, 8, ActiveInput.left ? kYellow : kMuted);
+		DrawText("R", PadX + static_cast<int>(27 * TSize), PadY - 4, 8, ActiveInput.right ? kYellow : kMuted);
+		DrawText("U", PadX - 3, PadY - static_cast<int>(35 * TSize), 8, ActiveInput.up ? kYellow : kMuted);
+		DrawText("D", PadX - 3, PadY + static_cast<int>(27 * TSize), 8, ActiveInput.down ? kYellow : kMuted);
+		// Responsive inner thumb nub showing exact 8-way direction
+		const float NubX = Pad.x + (Preferences->value.leftHanded ? -gTouchStickVisual.offset.x : gTouchStickVisual.offset.x);
+		const float NubY = Pad.y + gTouchStickVisual.offset.y;
+		DrawCircle(static_cast<int>(NubX), static_cast<int>(NubY), 15.0f * TSize,
+			ColorAlpha(gTouchStickVisual.active ? kCyan : kWhite, gTouchStickVisual.active ? std::min(0.85f, TOpacity + 0.15f) : TOpacity * 0.45f));
+		DrawCircleLines(static_cast<int>(NubX), static_cast<int>(NubY), 15.0f * TSize, gTouchStickVisual.active ? kYellow : kCyan);
 
-		// Right action diamond + Grab + Super
+		// Right action diamond + Grab + Super (exact QA centers preserved)
 		struct BtnSpec { int x; int y; const char* label; Color col; bool active; };
 		const BtnSpec Btns[] = {
 			{536, 294, "L", kCyan, ActiveInput.punch},
@@ -497,11 +552,13 @@ namespace
 		};
 		for (const BtnSpec& B : Btns)
 		{
-            Vector2 Center=Preferences->ControlPoint({static_cast<float>(B.x),static_cast<float>(B.y)},640,360);
-			DrawCircle(static_cast<int>(Center.x), static_cast<int>(Center.y), 16.0f*Preferences->value.touchSize, B.active ? ColorAlpha(B.col, 0.65f) : ColorAlpha(kPanel,Preferences->value.touchOpacity));
-			DrawCircleLines(static_cast<int>(Center.x), static_cast<int>(Center.y),16.0f*Preferences->value.touchSize,B.col);
-			const int Tw = MeasureText(B.label, 6);
-			DrawText(B.label,static_cast<int>(Center.x)-Tw/2,static_cast<int>(Center.y)-3,6,kWhite);
+			Vector2 Center = Preferences->ControlPoint({static_cast<float>(B.x), static_cast<float>(B.y)}, 640, 360);
+			const float BtnR = (B.active ? 18.5f : 17.0f) * TSize;
+			if (B.active) DrawCircle(static_cast<int>(Center.x), static_cast<int>(Center.y), BtnR + 3.0f, ColorAlpha(B.col, 0.28f));
+			DrawCircle(static_cast<int>(Center.x), static_cast<int>(Center.y), BtnR, B.active ? ColorAlpha(B.col, 0.72f) : ColorAlpha(kPanel, TOpacity));
+			DrawCircleLines(static_cast<int>(Center.x), static_cast<int>(Center.y), BtnR, B.active ? kYellow : B.col);
+			const int Tw = MeasureText(B.label, 7);
+			DrawText(B.label, static_cast<int>(Center.x) - Tw / 2, static_cast<int>(Center.y) - 3, 7, kWhite);
 		}
 	}
 
@@ -522,32 +579,145 @@ namespace
 		Input.grabPressed=Input.superPressed=Input.debugPressed=false;
 	}
 
-	void ReadTouchInput(RDA::InputFrame& OutP1, const Rectangle& DestViewport, bool& OutTouchDetected, bool AllowGameplayControls)
+	struct SOCDTracker
+	{
+		int lastHoriz = 0; // -1 left, +1 right
+		int lastVert = 0;  // -1 up, +1 down
+		bool prevLeft = false, prevRight = false, prevUp = false, prevDown = false;
+
+		void Apply(RDA::InputFrame& In)
+		{
+			if (In.left && !prevLeft) lastHoriz = -1;
+			if (In.right && !prevRight) lastHoriz = 1;
+			if (In.up && !prevUp) lastVert = -1;
+			if (In.down && !prevDown) lastVert = 1;
+			prevLeft = In.left; prevRight = In.right; prevUp = In.up; prevDown = In.down;
+
+			if (In.left && In.right)
+			{
+				In.left = (lastHoriz < 0);
+				In.right = (lastHoriz > 0);
+			}
+			if (In.up && In.down)
+			{
+				In.up = (lastVert < 0);
+				In.down = (lastVert > 0);
+			}
+		}
+	};
+	std::array<SOCDTracker, 2> gSocd{};
+
+	struct MenuRepeatTracker
+	{
+		int lastX = 0, lastY = 0;
+		float timerX = 0.0f, timerY = 0.0f;
+
+		static int Step(int dir, int& last, float& timer, float dt)
+		{
+			if (dir == 0) { last = 0; timer = 0.0f; return 0; }
+			if (dir != last) { last = dir; timer = 0.28f; return dir; }
+			timer -= dt;
+			if (timer <= 0.0f) { timer = 0.095f; return dir; }
+			return 0;
+		}
+	};
+
+	void ReadTouchInput(RDA::InputFrame& OutP1, const Rectangle& DestViewport, bool& OutTouchDetected, bool AllowGameplayControls, bool TouchOverlayVisible)
 	{
 		static RDA::InputFrame Previous{};
 		static bool PreviousGrab = false, PreviousSuper = false;
+		static int MovePointerId = -1;
 		RDA::InputFrame Touch{};
 		bool Grab = false, Super = false;
+		gTouchStickVisual = {};
+
 		const int Count = GetTouchPointCount();
 		if (Count > 0) OutTouchDetected = true;
 		// Menu targets can overlap the invisible joystick/buttons. Reset touch
-		// edges outside a match instead of interpreting a stage tap as direction.
-		const int Points = AllowGameplayControls ? (Count > 0 ? Count : (IsMouseButtonDown(MOUSE_LEFT_BUTTON) ? 1 : 0)) : 0;
+		// edges outside a match and only emulate touch via mouse when touch HUD is visible.
+		const bool UseMouseAsTouch = (Count == 0 && TouchOverlayVisible && IsMouseButtonDown(MOUSE_LEFT_BUTTON));
+		const int Points = AllowGameplayControls ? (Count > 0 ? Count : (UseMouseAsTouch ? 1 : 0)) : 0;
+		if (Points == 0) MovePointerId = -1;
+
+		const float TSize = Preferences->value.touchSize;
+		bool MovePointerStillHeld = false;
+		Vector2 MovePos{};
 		for (int i = 0; i < Points; ++i)
 		{
-			Vector2 P = Preferences->ControlInput(PointerLogical(DestViewport, Count > 0 ? GetTouchPosition(i) : GetMousePosition()),640,360);
-			if (P.x < 0 || P.x > RDA::kLogicalWidth || P.y < 0 || P.y > RDA::kLogicalHeight) continue;
-			const float Dx = P.x - 72, Dy = P.y - 294;
-			if (Dx * Dx + Dy * Dy <= 54 * 54*Preferences->value.touchSize*Preferences->value.touchSize)
+			const int Pid = Count > 0 ? GetTouchPointId(i) : -2;
+			Vector2 P = Preferences->ControlInput(PointerLogical(DestViewport, Count > 0 ? GetTouchPosition(i) : GetMousePosition()), 640, 360);
+			if (Pid == MovePointerId)
 			{
-				Touch.left |= Dx < -10; Touch.right |= Dx > 10;
-				Touch.up |= Dy < -14; Touch.down |= Dy > 14;
+				const float Dx = P.x - 72.0f, Dy = P.y - 294.0f;
+				if (Dx * Dx + Dy * Dy <= (145.0f * TSize) * (145.0f * TSize))
+				{
+					MovePointerStillHeld = true;
+					MovePos = P;
+				}
 			}
-			auto Hit = [&](float X, float Y) { return (P.x-X)*(P.x-X)+(P.y-Y)*(P.y-Y) <= 20*20*Preferences->value.touchSize*Preferences->value.touchSize; };
-			Touch.punch |= Hit(536,294); Touch.kick |= Hit(572,268);
-			Touch.special |= Hit(604,294); Touch.block |= Hit(572,320);
-			Grab |= Hit(500,268); Super |= Hit(500,320);
 		}
+		if (!MovePointerStillHeld) MovePointerId = -1;
+
+		static constexpr float kBtnCoords[6][2] = {
+			{536.f, 294.f}, {572.f, 268.f}, {604.f, 294.f}, {572.f, 320.f}, {500.f, 268.f}, {500.f, 320.f}
+		};
+		const float BtnHitR2 = (23.0f * TSize) * (23.0f * TSize);
+
+		for (int i = 0; i < Points; ++i)
+		{
+			const int Pid = Count > 0 ? GetTouchPointId(i) : -2;
+			Vector2 P = Preferences->ControlInput(PointerLogical(DestViewport, Count > 0 ? GetTouchPosition(i) : GetMousePosition()), 640, 360);
+			if (P.x < -20 || P.x > RDA::kLogicalWidth + 20 || P.y < -20 || P.y > RDA::kLogicalHeight + 20) continue;
+
+			const float Dx = P.x - 72.0f, Dy = P.y - 294.0f;
+			const float Dist2 = Dx * Dx + Dy * Dy;
+			if (MovePointerId == -1 && Dist2 <= (82.0f * TSize) * (82.0f * TSize) && P.x < 240.0f)
+			{
+				MovePointerId = Pid;
+				MovePointerStillHeld = true;
+				MovePos = P;
+			}
+			if (Pid == MovePointerId) continue;
+
+			// Action buttons: pick nearest button within generous 23px hit radius
+			int BestBtn = -1;
+			float BestDist2 = BtnHitR2;
+			for (int b = 0; b < 6; ++b)
+			{
+				const float bdx = P.x - kBtnCoords[b][0], bdy = P.y - kBtnCoords[b][1];
+				const float d2 = bdx * bdx + bdy * bdy;
+				if (d2 <= BestDist2) { BestDist2 = d2; BestBtn = b; }
+			}
+			if (BestBtn == 0) Touch.punch = true;
+			else if (BestBtn == 1) Touch.kick = true;
+			else if (BestBtn == 2) Touch.special = true;
+			else if (BestBtn == 3) Touch.block = true;
+			else if (BestBtn == 4) Grab = true;
+			else if (BestBtn == 5) Super = true;
+		}
+
+		if (MovePointerStillHeld)
+		{
+			const float Dx = MovePos.x - 72.0f, Dy = MovePos.y - 294.0f;
+			const float Dist = std::hypot(Dx, Dy);
+			const float Deadzone = 8.5f * TSize;
+			const float MaxVis = 28.0f * TSize;
+			gTouchStickVisual.active = true;
+			if (Dist > 0.001f)
+			{
+				const float Clamped = std::min(Dist, MaxVis);
+				gTouchStickVisual.offset = {(Dx / Dist) * Clamped, (Dy / Dist) * Clamped};
+			}
+			if (Dist > Deadzone)
+			{
+				const float AngleDeg = std::atan2(Dy, Dx) * (180.0f / 3.14159265f);
+				Touch.right |= std::fabs(AngleDeg) <= 70.0f;
+				Touch.left |= std::fabs(AngleDeg) >= 110.0f;
+				Touch.down |= (AngleDeg >= 20.0f && AngleDeg <= 160.0f);
+				Touch.up |= (AngleDeg <= -20.0f && AngleDeg >= -160.0f);
+			}
+		}
+
 		OutP1.left |= Touch.left; OutP1.right |= Touch.right; OutP1.up |= Touch.up; OutP1.down |= Touch.down;
 		OutP1.punch |= Touch.punch; OutP1.kick |= Touch.kick; OutP1.special |= Touch.special; OutP1.block |= Touch.block;
 		OutP1.leftPressed |= Touch.left && !Previous.left; OutP1.rightPressed |= Touch.right && !Previous.right;
@@ -558,39 +728,73 @@ namespace
 		Previous = Touch; PreviousGrab = Grab; PreviousSuper = Super;
 	}
 
+	bool IsPadButtonActive(int Pad, int Button)
+	{
+		if (IsGamepadButtonDown(Pad, Button)) return true;
+		if (Button == GAMEPAD_BUTTON_LEFT_TRIGGER_2 && GetGamepadAxisMovement(Pad, GAMEPAD_AXIS_LEFT_TRIGGER) > -0.25f) return true;
+		if (Button == GAMEPAD_BUTTON_RIGHT_TRIGGER_2 && GetGamepadAxisMovement(Pad, GAMEPAD_AXIS_RIGHT_TRIGGER) > -0.25f) return true;
+		return false;
+	}
+
+	struct PadPrevState
+	{
+		bool left = false, right = false, up = false, down = false;
+		bool punch = false, kick = false, special = false, block = false, grab = false, super = false;
+		bool pause = false, confirm = false;
+	};
+
 	void ReadGamepadInput(RDA::InputFrame& Out, int Pad)
 	{
+		static std::array<PadPrevState, 2> Previous{};
+		PadPrevState Cur{};
 		if (IsGamepadAvailable(Pad))
 		{
 			const float AxisX = GetGamepadAxisMovement(Pad, GAMEPAD_AXIS_LEFT_X);
 			const float AxisY = GetGamepadAxisMovement(Pad, GAMEPAD_AXIS_LEFT_Y);
-			Out.left = Out.left || AxisX < -Preferences->value.deadzone || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
-			Out.right = Out.right || AxisX > Preferences->value.deadzone || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
-			Out.up = Out.up || AxisY < -Preferences->value.deadzone || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_UP);
-			Out.down = Out.down || AxisY > Preferences->value.deadzone || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
-			Out.punch = Out.punch || IsGamepadButtonDown(Pad, Preferences->value.buttons[0]);
-			Out.kick = Out.kick || IsGamepadButtonDown(Pad, Preferences->value.buttons[1]);
-			Out.special = Out.special || IsGamepadButtonDown(Pad, Preferences->value.buttons[2]);
-			Out.block = Out.block || IsGamepadButtonDown(Pad, Preferences->value.buttons[3]);
+			const float Mag = std::hypot(AxisX, AxisY);
+			bool StickLeft = false, StickRight = false, StickUp = false, StickDown = false;
+			if (Mag > Preferences->value.deadzone)
+			{
+				const float AngleDeg = std::atan2(AxisY, AxisX) * (180.0f / 3.14159265f);
+				StickRight = std::fabs(AngleDeg) <= 70.0f;
+				StickLeft = std::fabs(AngleDeg) >= 110.0f;
+				StickDown = (AngleDeg >= 20.0f && AngleDeg <= 160.0f);
+				StickUp = (AngleDeg <= -20.0f && AngleDeg >= -160.0f);
+			}
+			Cur.left = StickLeft || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+			Cur.right = StickRight || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
+			Cur.up = StickUp || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_UP);
+			Cur.down = StickDown || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
+			Cur.punch = IsPadButtonActive(Pad, Preferences->value.buttons[0]);
+			Cur.kick = IsPadButtonActive(Pad, Preferences->value.buttons[1]);
+			Cur.special = IsPadButtonActive(Pad, Preferences->value.buttons[2]);
+			Cur.block = IsPadButtonActive(Pad, Preferences->value.buttons[3]) || IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
+			Cur.grab = IsPadButtonActive(Pad, Preferences->value.buttons[4]);
+			Cur.super = IsPadButtonActive(Pad, Preferences->value.buttons[5]);
+			Cur.pause = IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+			Cur.confirm = IsGamepadButtonDown(Pad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
 
-			Out.upPressed = Out.upPressed || IsGamepadButtonPressed(Pad, GAMEPAD_BUTTON_LEFT_FACE_UP);
-			Out.punchPressed = Out.punchPressed || IsGamepadButtonPressed(Pad, Preferences->value.buttons[0]);
-			Out.kickPressed = Out.kickPressed || IsGamepadButtonPressed(Pad, Preferences->value.buttons[1]);
-			Out.specialPressed = Out.specialPressed || IsGamepadButtonPressed(Pad, Preferences->value.buttons[2]);
-			Out.blockPressed = Out.blockPressed || IsGamepadButtonPressed(Pad, Preferences->value.buttons[3]);
-			Out.grabPressed = Out.grabPressed || IsGamepadButtonPressed(Pad, Preferences->value.buttons[4]);
-			Out.superPressed = Out.superPressed || IsGamepadButtonPressed(Pad, Preferences->value.buttons[5]);
-			Out.pausePressed = Out.pausePressed || IsGamepadButtonPressed(Pad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
-			Out.confirmPressed = Out.confirmPressed || IsGamepadButtonPressed(Pad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+			const auto& Last = Previous[static_cast<size_t>(Pad)];
+			Out.left |= Cur.left; Out.right |= Cur.right; Out.up |= Cur.up; Out.down |= Cur.down;
+			Out.punch |= Cur.punch; Out.kick |= Cur.kick; Out.special |= Cur.special; Out.block |= Cur.block;
+
+			Out.leftPressed |= Cur.left && !Last.left;
+			Out.rightPressed |= Cur.right && !Last.right;
+			Out.upPressed |= Cur.up && !Last.up;
+			Out.downPressed |= Cur.down && !Last.down;
+			Out.punchPressed |= Cur.punch && !Last.punch;
+			Out.kickPressed |= Cur.kick && !Last.kick;
+			Out.specialPressed |= Cur.special && !Last.special;
+			Out.blockPressed |= Cur.block && !Last.block;
+			Out.grabPressed |= (Cur.grab && !Last.grab) || (Cur.punch && Cur.kick && (!Last.punch || !Last.kick));
+			Out.superPressed |= Cur.super && !Last.super;
+			Out.pausePressed |= Cur.pause && !Last.pause;
+			Out.confirmPressed |= Cur.confirm && !Last.confirm;
 		}
-		static std::array<RDA::InputFrame,2> Previous{};
-		const auto& Last=Previous[static_cast<size_t>(Pad)];
-		Out.upPressed|=Out.up&&!Last.up; Out.downPressed|=Out.down&&!Last.down;
-		Out.leftPressed|=Out.left&&!Last.left; Out.rightPressed|=Out.right&&!Last.right;
-		Previous[static_cast<size_t>(Pad)]=Out;
+		Previous[static_cast<size_t>(Pad)] = Cur;
 	}
 
-	RDA::InputFrame ReadPlayerOneInput(const Rectangle& DestViewport, bool& InOutTouchActive, bool AllowGameplayTouch)
+	RDA::InputFrame ReadPlayerOneInput(const Rectangle& DestViewport, bool& InOutTouchActive, bool AllowGameplayTouch, bool TouchOverlayVisible)
 	{
 		RDA::InputFrame Out{};
 		Out.left = Preferences->Down(0,0);
@@ -616,9 +820,9 @@ namespace
 		Out.confirmPressed = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE);
 		Out.debugPressed = IsKeyPressed(KEY_F1);
 
-		ReadGamepadInput(Out,0);
-
-		ReadTouchInput(Out, DestViewport, InOutTouchActive, AllowGameplayTouch);
+		gSocd[0].Apply(Out);
+		ReadGamepadInput(Out, 0);
+		ReadTouchInput(Out, DestViewport, InOutTouchActive, AllowGameplayTouch, TouchOverlayVisible);
 		return Out;
 	}
 
@@ -644,7 +848,8 @@ namespace
 		Out.blockPressed = Preferences->Pressed(1,7);
 		Out.grabPressed = Preferences->Pressed(1,8) || (Preferences->Down(1,4) && Preferences->Pressed(1,5)) || (Preferences->Pressed(1,4) && Preferences->Down(1,5));
 		Out.superPressed = Preferences->Pressed(1,9);
-		ReadGamepadInput(Out,1);
+		gSocd[1].Apply(Out);
+		ReadGamepadInput(Out, 1);
 		return Out;
 	}
 }
@@ -703,7 +908,7 @@ int main(int argc, char** argv)
         SLTMobile::OpenOnline(Settings.value.master,Settings.value.music,Settings.value.effects,Settings.value.touchOpacity);
 #endif
     };
-    if(!RenderSmokeDirectory.empty()) { Settings.Defaults();Settings.value.quality=0; }
+    if(!RenderSmokeDirectory.empty()) { Settings.Defaults(); Settings.ApplyQualityPreset(3); Settings.smokeScaleOverride = 2; }
     Settings.ApplyWindow(!RenderSmokeDirectory.empty()||!SettingsSmokeDirectory.empty());
 
 	SetExitKey(KEY_NULL);
@@ -717,7 +922,7 @@ int main(int argc, char** argv)
 	InitAudioDevice();
 
 	RenderTexture2D Canvas = LoadRenderTexture(RDA::kLogicalWidth*Settings.RenderScale(), RDA::kLogicalHeight*Settings.RenderScale());
-	SetTextureFilter(Canvas.texture, TEXTURE_FILTER_POINT);
+	SetTextureFilter(Canvas.texture, Settings.value.smoothFilter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
 
 	const fs::path ContentRoot = FindContentRoot();
 	const fs::path ArtRoot = ContentRoot / "RuaDeAco" / "Art";
@@ -803,6 +1008,11 @@ int main(int argc, char** argv)
 
 	AppScreen Screen = AppScreen::MainMenu;
 	int MenuCursor = 0;
+	int PauseCursor = 0;
+	int MatchOverCursor = 0;
+	int HoverMenuIdx = -1;
+	int HoverPortraitIdx = -1;
+	int HoverStageIdx = -1;
 	RDA::GameMode SelectedMode = RDA::GameMode::VsCpu;
 	RDA::AiDifficulty SelectedDifficulty = RDA::AiDifficulty::Normal;
 	int SelectedP1 = 0; // Guto Barba
@@ -820,6 +1030,10 @@ int main(int argc, char** argv)
 	int GlobalTicks = 0;
 
 	std::unique_ptr<RDA::CombatWorld> World;
+	RDACharacterFX::CombatFXSystem CombatFX;
+	MenuRepeatTracker MenuRepeat{};
+	Vector2 LastMouseRaw = GetMousePosition();
+	std::array<float, 2> HealthTrail{1.0f, 1.0f};
 	if (!RenderSmokeDirectory.empty()) fs::create_directories(RenderSmokeDirectory);
     if(!SettingsSmokeDirectory.empty())fs::create_directories(SettingsSmokeDirectory);
 	AppScreen LoggedScreen = static_cast<AppScreen>(-1);
@@ -834,8 +1048,13 @@ int main(int argc, char** argv)
         Settings.Update();
         if(Settings.changed) {
             if(Settings.windowChanged)Settings.ApplyWindow(!RenderSmokeDirectory.empty()||!SettingsSmokeDirectory.empty());
-            if(Canvas.texture.width!=RDA::kLogicalWidth*Settings.RenderScale()) { UnloadRenderTexture(Canvas);Canvas=LoadRenderTexture(RDA::kLogicalWidth*Settings.RenderScale(),RDA::kLogicalHeight*Settings.RenderScale());SetTextureFilter(Canvas.texture,TEXTURE_FILTER_POINT); }
+            if(Canvas.texture.width!=RDA::kLogicalWidth*Settings.RenderScale()) { UnloadRenderTexture(Canvas);Canvas=LoadRenderTexture(RDA::kLogicalWidth*Settings.RenderScale(),RDA::kLogicalHeight*Settings.RenderScale()); }
+            SetTextureFilter(Canvas.texture, Settings.value.smoothFilter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
         }
+        StageRenderer.qualityTier = Settings.value.quality;
+        StageRenderer.decorativeEffects = Settings.value.particles;
+        StageRenderer.lightingEffects = Settings.value.lighting;
+        StageRenderer.postEffects = Settings.value.postFx;
         #if defined(_WIN32)
         SetMasterVolume(RDAOnline::Active()?0:Settings.value.master);
         if(RenderSmokeDirectory.empty())SetTargetFPS(RDAOnline::Active()?15:Settings.value.fps);
@@ -846,7 +1065,11 @@ int main(int argc, char** argv)
         for(auto& Stage:StageVisuals)if(Stage.hasMusic)SetMusicVolume(Stage.music,Settings.value.music);
         bShowTouchOverlay=Settings.value.touch;
         const bool AndroidPause=SLTPrefs::Mobile&&SLTMobile::PauseRequested.exchange(false);
-        if(World && !World->IsPaused() && (AndroidPause || ((SLTPrefs::Mobile||Settings.value.autoPause) && !IsWindowFocused()) || Settings.open))World->TogglePause();
+        if(World && !World->IsPaused() && (AndroidPause || ((SLTPrefs::Mobile||Settings.value.autoPause) && !IsWindowFocused()) || Settings.open)) {
+            World->TogglePause();
+            PauseCursor = 0;
+            bShowMoveList = false;
+        }
 		GlobalTicks += 1;
         if(!SettingsSmokeDirectory.empty())Settings.Show((GlobalTicks-1)/2);
 		CameraTrauma=std::max(0.f,CameraTrauma-GetFrameTime());
@@ -863,6 +1086,7 @@ int main(int argc, char** argv)
 				SelectedMode = RDA::GameMode::LocalVersus;
 				PrepareFighterVisuals(SelectedP1,SelectedP2);
 				World = std::make_unique<RDA::CombatWorld>(RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP1)), RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP2)), SelectedMode, static_cast<RDA::StageId>(SelectedStage));
+				CombatFX.Reset(); HealthTrail = {1.0f, 1.0f};
 				Screen = AppScreen::Match;
 			}
 			if (GlobalTicks >= 1083 && (GlobalTicks-1083)%320 == 0)
@@ -872,6 +1096,7 @@ int main(int argc, char** argv)
 				SelectedP1=0; SelectedP2=3; SelectedStage=SmokeFinisher; SelectedMode=RDA::GameMode::LocalVersus;
 				PrepareFighterVisuals(SelectedP1,SelectedP2);
 				World=std::make_unique<RDA::CombatWorld>(RDA::GetGutoBarba(),RDA::GetAstroRiso(),SelectedMode,static_cast<RDA::StageId>(SelectedStage));
+				CombatFX.Reset(); HealthTrail = {1.0f, 1.0f};
 				RDA::InputFrame Empty{}, Punch{}, Grab{};
 				for(int i=0;i<105;++i) World->Step(Empty,Empty);
 				World->fighters[0].roundWins=1; World->fighters[0].x=300; World->fighters[1].x=330; World->fighters[1].health=10;
@@ -905,8 +1130,11 @@ int main(int argc, char** argv)
 			DrawH
 		};
 
-		RDA::InputFrame P1 = ReadPlayerOneInput(DestViewport, bShowTouchOverlay, Screen == AppScreen::Match && !Settings.open && World && !World->IsPaused());
+		RDA::InputFrame P1 = ReadPlayerOneInput(DestViewport, bShowTouchOverlay, Screen == AppScreen::Match && !Settings.open && World && !World->IsPaused(), bShowTouchOverlay);
         if(SettingsWasOpen||Settings.open)P1={};
+		const bool MenuBackPressed = !SettingsWasOpen && !Settings.open &&
+			(IsKeyPressed(KEY_BACK) || (!SLTPrefs::Mobile && IsMouseButtonPressed(MOUSE_RIGHT_BUTTON)) ||
+			 IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT));
 		P1.pausePressed |= !SettingsWasOpen && !Settings.open && IsKeyPressed(KEY_BACK);
 		static bool PauseWasDown=false;
 		bool PauseDown=false;
@@ -914,39 +1142,112 @@ int main(int argc, char** argv)
 		if(Screen==AppScreen::Match && !SettingsWasOpen && !Settings.open) P1.pausePressed|=PauseDown&&!PauseWasDown;
 		PauseWasDown=PauseDown;
 		static bool PointerWasDown = false;
+		const Vector2 RawMouse = GetMousePosition();
+		const bool MouseMoved = !SLTPrefs::Mobile && (std::fabs(RawMouse.x - LastMouseRaw.x) > 1.5f || std::fabs(RawMouse.y - LastMouseRaw.y) > 1.5f);
+		if (MouseMoved) LastMouseRaw = RawMouse;
 		const bool PointerDown = GetTouchPointCount() > 0 || IsMouseButtonDown(MOUSE_LEFT_BUTTON);
 		const bool PointerTap = PointerDown && !PointerWasDown && !SettingsWasOpen && !Settings.open;
 		PointerWasDown = PointerDown;
-		const Vector2 Pointer = PointerLogical(DestViewport, GetTouchPointCount() > 0 ? GetTouchPosition(0) : GetMousePosition());
+		const Vector2 Pointer = PointerLogical(DestViewport, GetTouchPointCount() > 0 ? GetTouchPosition(0) : RawMouse);
 		auto Tap = [&](float X, float Y, float W, float H) { return PointerTap && CheckCollisionPointRec(Pointer, Rectangle{X,Y,W,H}); };
+		auto Hover = [&](float X, float Y, float W, float H) { return !SLTPrefs::Mobile && CheckCollisionPointRec(Pointer, Rectangle{X,Y,W,H}); };
+
+		auto StartSelectedMatch = [&]() {
+			const RDA::FighterDef& F1 = RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP1));
+			const RDA::FighterDef& F2 = RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP2));
+			const RDA::StageId Stage = static_cast<RDA::StageId>(SelectedStage);
+			PrepareFighterVisuals(SelectedP1, SelectedP2);
+			World = std::make_unique<RDA::CombatWorld>(F1, F2, SelectedMode, Stage);
+			CombatFX.Reset();
+			HealthTrail = {1.0f, 1.0f};
+			TraceLog(LOG_INFO, "RDA_MATCH_STAGE: %d p1=%d p2=%d", static_cast<int>(World->Stage()), SelectedP1, SelectedP2);
+			bShowMoveList = false;
+			bTrainingCpuActive = false;
+			PauseCursor = 0;
+			MatchOverCursor = 0;
+			if (StageVisuals[static_cast<size_t>(SelectedStage)].hasMusic)
+			{
+				PlayMusicStream(StageVisuals[static_cast<size_t>(SelectedStage)].music);
+			}
+			Screen = AppScreen::Match;
+		};
+
         if((Screen!=AppScreen::Match && Tap(548,326,88,30)) || (!SLTPrefs::Mobile&&!SettingsWasOpen&&!Settings.open&&IsKeyPressed(KEY_F10)))Settings.Show();
-        if(Screen==AppScreen::Match && World && World->IsPaused() && Tap(160,182,320,20))Settings.Show();
-        if(Screen==AppScreen::Match && World && SelectedMode==RDA::GameMode::Training && !Settings.open) {
+        if(Screen==AppScreen::Match && World && SelectedMode==RDA::GameMode::Training && !Settings.open && !World->IsPaused()) {
             if(Tap(180,87,85,23))World->ToggleDebugBoxes();
             if(Tap(270,87,85,23))World->ResetTrainingPositions();
             if(Tap(360,87,90,23))bTrainingCpuActive=!bTrainingCpuActive;
         }
-		if (Screen == AppScreen::MainMenu)
+		HoverMenuIdx = -1;
+		HoverPortraitIdx = -1;
+		HoverStageIdx = -1;
+		if (Screen == AppScreen::MainMenu && !Settings.open && !SettingsWasOpen)
 		{
-			for (int i=0; i<6; ++i) if (Tap(64.f+(i%2)*272,142.f+(i/2)*56,240,44)) { MenuCursor=i; P1.confirmPressed=true; }
-			if (Tap(160,304,320,26)) SelectedDifficulty=static_cast<RDA::AiDifficulty>((static_cast<int>(SelectedDifficulty)+1)%3);
+			for (int i=0; i<6; ++i) {
+				const float bx = 64.f+(i%2)*272, by = 142.f+(i/2)*56;
+				if (Hover(bx, by, 240, 44)) {
+					HoverMenuIdx = i;
+					if (MouseMoved) MenuCursor = i;
+				}
+				if (Tap(bx, by, 240, 44)) { MenuCursor=i; P1.confirmPressed=true; }
+			}
+			if (Tap(160,304,320,26)) {
+				SelectedDifficulty=static_cast<RDA::AiDifficulty>((static_cast<int>(SelectedDifficulty)+1)%3);
+				PlayWorldSound(Sounds, RDA::SoundEvent::Swing, RDA::FighterId::GutoBarba);
+			}
 		}
-		else if (Screen == AppScreen::CharacterSelect)
+		else if (Screen == AppScreen::CharacterSelect && !Settings.open && !SettingsWasOpen)
 		{
-			for (int i=0;i<RDA::kFighterCount;++i) if (Tap(26.0f+i*98,46,90,118)) { if (SelectStep==0) SelectedP1=i; else { SelectedP2=i; SelectStep=1; } P1.confirmPressed=true; }
-			for (int i=0;i<RDA::kStageCount;++i) if (SelectStep==2 && Tap(26.0f+i*198,276,190,48)) { SelectedStage=i; P1.confirmPressed=true; }
-			if (Tap(0,0,90,34)) P1.pausePressed=true;
+			for (int i=0;i<RDA::kFighterCount;++i) {
+				if (Hover(26.0f+i*98,46,90,118)) HoverPortraitIdx = i;
+				if (Tap(26.0f+i*98,46,90,118)) {
+					if (SelectStep==0) { SelectedP1=i; SelectStep=1; PlayWorldSound(Sounds, RDA::SoundEvent::HitLight, static_cast<RDA::FighterId>(SelectedP1)); }
+					else if (SelectStep==1) { SelectedP2=i; SelectStep=2; PlayWorldSound(Sounds, RDA::SoundEvent::HitLight, static_cast<RDA::FighterId>(SelectedP2)); }
+					else { SelectedP2=i; PlayWorldSound(Sounds, RDA::SoundEvent::HitLight, static_cast<RDA::FighterId>(SelectedP2)); }
+				}
+			}
+			for (int i=0;i<RDA::kStageCount;++i) {
+				if (Hover(26.0f+i*198,276,190,48)) HoverStageIdx = i;
+				if (Tap(26.0f+i*198,276,190,48)) {
+					SelectedStage=i;
+					if (SelectStep==2) StartSelectedMatch();
+					else PlayWorldSound(Sounds, RDA::SoundEvent::Swing, static_cast<RDA::FighterId>(SelectedP1));
+				}
+			}
+			if (Tap(0,0,96,36)) P1.pausePressed=true;
 		}
-		else if (Screen == AppScreen::Match && World)
+		else if (Screen == AppScreen::Match && World && !Settings.open && !SettingsWasOpen)
 		{
 			if (Tap(590,0,50,46)) P1.pausePressed=true;
 			if (World->IsPaused())
 			{
-				if (Tap(160,122,320,20)) P1.pausePressed=true;
-				if (Tap(160,142,320,20)) bShowMoveList=!bShowMoveList;
-				if (Tap(160,162,320,20)) P1.debugPressed=true;
-				if (Tap(160,202,320,20)) { Screen=AppScreen::CharacterSelect; SelectStep=0; }
-				if (Tap(160,222,320,20)) Screen=AppScreen::MainMenu;
+				if (bShowMoveList)
+				{
+					// Modal isolation: tapping inside move list closes it instead of hitting pause rows beneath
+					if (Tap(140, 88, 360, 190)) bShowMoveList = false;
+				}
+				else
+				{
+					for (int i = 0; i < 6; ++i)
+					{
+						const float ry = 120.0f + i * 25.0f;
+						if (MouseMoved && Hover(154.0f, ry, 332.0f, 22.0f)) PauseCursor = i;
+						if (Tap(154.0f, ry, 332.0f, 22.0f))
+						{
+							PauseCursor = i;
+							P1.confirmPressed = true;
+						}
+					}
+				}
+			}
+			else if (World->Phase() == RDA::CombatPhase::MatchOver)
+			{
+				for (int i = 0; i < 3; ++i)
+				{
+					const float bx = 110.0f + i * 144.0f;
+					if (MouseMoved && Hover(bx, 318.0f, 132.0f, 28.0f)) MatchOverCursor = i;
+					if (Tap(bx, 318.0f, 132.0f, 28.0f)) { MatchOverCursor = i; P1.confirmPressed = true; }
+				}
 			}
 		}
 		RDA::InputFrame P2Key = ReadPlayerTwoKeyboardInput();
@@ -963,14 +1264,30 @@ int main(int argc, char** argv)
 		if (Screen != AppScreen::Match) for (auto& StageVisual : StageVisuals) if(StageVisual.hasMusic && IsMusicStreamPlaying(StageVisual.music)) StopMusicStream(StageVisual.music);
 
         if(!Settings.open && !SettingsWasOpen) {
+		const float navDt = static_cast<float>(FrameSeconds);
+		const int heldNavX = (P1.right || P2Key.right) ? 1 : ((P1.left || P2Key.left) ? -1 : 0);
+		const int heldNavY = (P1.down || P2Key.down) ? 1 : ((P1.up || P2Key.up) ? -1 : 0);
+		int navX = 0, navY = 0;
+		if (Screen != AppScreen::Match || (World && (World->IsPaused() || World->Phase() == RDA::CombatPhase::MatchOver)))
+		{
+			navX = MenuRepeatTracker::Step(heldNavX, MenuRepeat.lastX, MenuRepeat.timerX, navDt);
+			navY = MenuRepeatTracker::Step(heldNavY, MenuRepeat.lastY, MenuRepeat.timerY, navDt);
+		}
+
 		if (Screen == AppScreen::MainMenu)
 		{
-			if (P1.upPressed || P2Key.upPressed) MenuCursor = (MenuCursor + 5) % 6;
-			if (P1.downPressed || P2Key.downPressed) MenuCursor = (MenuCursor + 1) % 6;
-			if (P1.leftPressed || P1.rightPressed)
+			StageRenderer.UpdateMenuBackdrop(navDt);
+			// True 2-column x 3-row grid navigation
+			if (navY < 0) MenuCursor = (MenuCursor + 4) % 6;
+			if (navY > 0) MenuCursor = (MenuCursor + 2) % 6;
+			if (navX != 0) MenuCursor ^= 1;
+			if (IsKeyPressed(KEY_TAB) || IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_E) ||
+				IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_TRIGGER_1) ||
+				IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
 			{
-				const int NextDiff = (static_cast<int>(SelectedDifficulty) + 1) % 3;
-				SelectedDifficulty = static_cast<RDA::AiDifficulty>(NextDiff);
+				const int delta = (IsKeyPressed(KEY_Q) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_TRIGGER_1)) ? 2 : 1;
+				SelectedDifficulty = static_cast<RDA::AiDifficulty>((static_cast<int>(SelectedDifficulty) + delta) % 3);
+				PlayWorldSound(Sounds, RDA::SoundEvent::Swing, RDA::FighterId::GutoBarba);
 			}
 			if (P1.confirmPressed || P1.punchPressed)
 			{
@@ -991,15 +1308,23 @@ int main(int argc, char** argv)
 		}
 		else if (Screen == AppScreen::CharacterSelect)
 		{
-			if (P1.pausePressed)
+			if (P1.pausePressed || MenuBackPressed)
 			{
 				if (SelectStep > 0) SelectStep -= 1;
 				else Screen = AppScreen::MainMenu;
 			}
+			else if (navY > 0 && SelectStep < 2)
+			{
+				SelectStep = 2;
+			}
+			else if (navY < 0 && SelectStep == 2)
+			{
+				SelectStep = 1;
+			}
 			else if (SelectStep == 0)
 			{
-				if (P1.leftPressed) SelectedP1 = (SelectedP1 + RDA::kFighterCount - 1) % RDA::kFighterCount;
-				if (P1.rightPressed) SelectedP1 = (SelectedP1 + 1) % RDA::kFighterCount;
+				if (navX < 0) SelectedP1 = (SelectedP1 + RDA::kFighterCount - 1) % RDA::kFighterCount;
+				if (navX > 0) SelectedP1 = (SelectedP1 + 1) % RDA::kFighterCount;
 				if (P1.confirmPressed || P1.punchPressed)
 				{
 					SelectStep = 1;
@@ -1008,8 +1333,8 @@ int main(int argc, char** argv)
 			}
 			else if (SelectStep == 1)
 			{
-				if (P1.leftPressed || P2Key.leftPressed) SelectedP2 = (SelectedP2 + RDA::kFighterCount - 1) % RDA::kFighterCount;
-				if (P1.rightPressed || P2Key.rightPressed) SelectedP2 = (SelectedP2 + 1) % RDA::kFighterCount;
+				if (navX < 0) SelectedP2 = (SelectedP2 + RDA::kFighterCount - 1) % RDA::kFighterCount;
+				if (navX > 0) SelectedP2 = (SelectedP2 + 1) % RDA::kFighterCount;
 				if (P1.confirmPressed || P1.punchPressed || P2Key.punchPressed)
 				{
 					SelectStep = 2;
@@ -1018,23 +1343,11 @@ int main(int argc, char** argv)
 			}
 			else if (SelectStep == 2)
 			{
-				if (P1.leftPressed || P2Key.leftPressed) SelectedStage = (SelectedStage + RDA::kStageCount - 1) % RDA::kStageCount;
-				if (P1.rightPressed || P2Key.rightPressed) SelectedStage = (SelectedStage + 1) % RDA::kStageCount;
+				if (navX < 0) SelectedStage = (SelectedStage + RDA::kStageCount - 1) % RDA::kStageCount;
+				if (navX > 0) SelectedStage = (SelectedStage + 1) % RDA::kStageCount;
 				if (P1.confirmPressed || P1.punchPressed)
 				{
-					const RDA::FighterDef& F1 = RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP1));
-					const RDA::FighterDef& F2 = RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP2));
-					const RDA::StageId Stage = static_cast<RDA::StageId>(SelectedStage);
-					PrepareFighterVisuals(SelectedP1,SelectedP2);
-					World = std::make_unique<RDA::CombatWorld>(F1, F2, SelectedMode, Stage);
-					TraceLog(LOG_INFO,"RDA_MATCH_STAGE: %d p1=%d p2=%d",static_cast<int>(World->Stage()),SelectedP1,SelectedP2);
-					bShowMoveList = false;
-					bTrainingCpuActive = false;
-					if (StageVisuals[static_cast<size_t>(SelectedStage)].hasMusic)
-					{
-						PlayMusicStream(StageVisuals[static_cast<size_t>(SelectedStage)].music);
-					}
-					Screen = AppScreen::Match;
+					StartSelectedMatch();
 				}
 			}
 		}
@@ -1049,22 +1362,41 @@ int main(int argc, char** argv)
 			if (P1.pausePressed)
 			{
 				if (bShowMoveList) bShowMoveList = false;
-				else World->TogglePause();
+				else { World->TogglePause(); PauseCursor = 0; }
 			}
 
 			if (World->IsPaused())
 			{
 				SimulationAccumulator=0; PendingP1={}; PendingP2={};
-				if (P1.debugPressed) World->ToggleDebugBoxes();
-				if (IsKeyPressed(KEY_M)) bShowMoveList = !bShowMoveList;
-				if (IsKeyPressed(KEY_C))
+				if (bShowMoveList)
 				{
-					Screen = AppScreen::CharacterSelect;
-					SelectStep = 0;
+					if (MenuBackPressed || IsKeyPressed(KEY_M) || P1.confirmPressed || P1.punchPressed)
+						bShowMoveList = false;
 				}
-				if (IsKeyPressed(KEY_Q))
+				else
 				{
-					Screen = AppScreen::MainMenu;
+					if (MenuBackPressed) { World->TogglePause(); }
+					else
+					{
+						if (navY < 0) PauseCursor = (PauseCursor + 5) % 6;
+						if (navY > 0) PauseCursor = (PauseCursor + 1) % 6;
+						if (P1.debugPressed) World->ToggleDebugBoxes();
+						if (IsKeyPressed(KEY_M)) bShowMoveList = true;
+						if (IsKeyPressed(KEY_C)) { Screen = AppScreen::CharacterSelect; SelectStep = 0; }
+						if (IsKeyPressed(KEY_Q)) { Screen = AppScreen::MainMenu; }
+						if (P1.confirmPressed || P1.punchPressed)
+						{
+							switch (PauseCursor)
+							{
+							case 0: World->TogglePause(); break;
+							case 1: bShowMoveList = true; break;
+							case 2: World->ToggleDebugBoxes(); break;
+							case 3: Settings.Show(); break;
+							case 4: Screen = AppScreen::CharacterSelect; SelectStep = 0; break;
+							case 5: Screen = AppScreen::MainMenu; break;
+							}
+						}
+					}
 				}
 			}
 			else
@@ -1083,9 +1415,13 @@ int main(int argc, char** argv)
 
 				if (World->Phase() == RDA::CombatPhase::MatchOver)
 				{
+					if (navX < 0) MatchOverCursor = (MatchOverCursor + 2) % 3;
+					if (navX > 0) MatchOverCursor = (MatchOverCursor + 1) % 3;
 					if (P1.confirmPressed || P1.punchPressed)
 					{
-						World->RestartMatch();
+						if (MatchOverCursor == 0) { World->RestartMatch(); CombatFX.Reset(); HealthTrail = {1.0f, 1.0f}; }
+						else if (MatchOverCursor == 1) { Screen = AppScreen::CharacterSelect; SelectStep = 0; }
+						else { Screen = AppScreen::MainMenu; }
 					}
 					if (IsKeyPressed(KEY_C))
 					{
@@ -1119,19 +1455,14 @@ int main(int argc, char** argv)
 		BeginTextureMode(Canvas);
         rlPushMatrix();rlScalef(static_cast<float>(Settings.RenderScale()),static_cast<float>(Settings.RenderScale()),1);
 		ClearBackground(kInk);
+        // Keep RenderTexture alpha opaque (1.0) while blending RGB normally so dark shadows/vignette never punch alpha holes
+        rlSetBlendFactorsSeparate(0x0302, 0x0303, 0x0000, 0x0001, 0x8006, 0x8006);
+        BeginBlendMode(BLEND_CUSTOM_SEPARATE);
 
 		if (Screen == AppScreen::MainMenu)
 		{
-			const StageVisualBank& BgStage = StageVisuals[0];
-			if (BgStage.background.id != 0)
-			{
-				DrawTexturePro(
-					BgStage.background,
-					Rectangle{0, 0, static_cast<float>(BgStage.background.width), static_cast<float>(BgStage.background.height)},
-					Rectangle{0, 0, static_cast<float>(RDA::kLogicalWidth), static_cast<float>(RDA::kLogicalHeight)},
-					Vector2{0, 0}, 0.0f, WHITE);
-				DrawRectangle(0, 0, RDA::kLogicalWidth, RDA::kLogicalHeight, Color{4, 8, 20, 175});
-			}
+			StageRenderer.DrawMenuBackdrop();
+			DrawRectangle(0, 0, RDA::kLogicalWidth, RDA::kLogicalHeight, Color{4, 8, 20, 162});
 
 			if (LogoTex.id != 0)
 			{
@@ -1148,7 +1479,8 @@ int main(int argc, char** argv)
 				DrawText("RUA DE ACO", 218, 28, 30, kCyan);
 			}
 
-            DrawRectangle(52,130,536,184,kPanel);
+            DrawRectangle(52,130,536,194,Color{10, 16, 32, 224});
+            DrawRectangleLines(52,130,536,194,Color{41, 217, 255, 85});
 			const char* DiffNames[] = {"FACIL", "NORMAL", "DIFICIL"};
 			const char* Items[] = {
 				TextFormat("1. VS CPU (%s)", DiffNames[static_cast<int>(SelectedDifficulty)]),
@@ -1159,21 +1491,34 @@ int main(int argc, char** argv)
                 SLTPrefs::Mobile?"6. FECHAR JOGO":"6. SAIR"
 			};
             for(int i=0;i<6;i++) {
-                int x=64+(i%2)*272,y=142+(i/2)*56;
-                DrawRectangle(x,y,240,44,MenuCursor==i?Color{40,63,87,250}:Color{16,25,44,245});
-                DrawRectangleLines(x,y,240,44,MenuCursor==i?kYellow:kCyan);
-                int font=10;DrawText(Items[i],x+12,y+17,font,MenuCursor==i?kYellow:kWhite);
+                const int x=64+(i%2)*272, y=142+(i/2)*56;
+                const bool active = (MenuCursor==i);
+                const bool hovered = (HoverMenuIdx==i);
+                DrawRectangle(x,y,240,44,active?Color{40,63,92,252}:(hovered?Color{26,42,68,248}:Color{16,25,44,245}));
+                if (active) DrawRectangle(x, y, 4, 44, kYellow);
+                DrawRectangleLinesEx(Rectangle{static_cast<float>(x),static_cast<float>(y),240.f,44.f}, active?1.5f:1.0f, active?kYellow:kCyan);
+                const int font=10;
+                DrawText(Items[i],x+12,y+17,font,active?kYellow:kWhite);
             }
 
-			DrawText(SLTPrefs::Mobile?"TOQUE PARA ESCOLHER O MODO | CONFIGURACOES: TELA, AUDIO E CONTROLES":"Setas: navegar | Enter: confirmar | Configuracoes: tela, audio e controles",
-				38, 336, 10, kMuted);
-			if (bShowTouchOverlay) DrawText("TOQUE PARA ESCOLHER | TOQUE AQUI: DIFICULDADE", 166, 310, 8, kCyan);
+            // Visible clickable Difficulty selector on both Windows and Android
+            const bool diffHover = Hover(160, 304, 320, 22);
+            DrawRectangle(160, 304, 320, 20, diffHover ? Color{34, 54, 82, 240} : Color{18, 28, 48, 225});
+            DrawRectangleLines(160, 304, 320, 20, diffHover ? kYellow : Color{41, 217, 255, 160});
+            const char* diffPill = TextFormat("< DIFICULDADE CPU: %s (TAB / CLIQUE) >", DiffNames[static_cast<int>(SelectedDifficulty)]);
+            DrawText(diffPill, 320 - MeasureText(diffPill, 8) / 2, 310, 8, diffHover ? kYellow : kCyan);
+
+			DrawText(SLTPrefs::Mobile?"TOQUE PARA ESCOLHER | CONFIGURACOES: GRAFICOS, AUDIO E CONTROLES":"Setas/Mouse: navegar | Enter/Clique: confirmar | Tab: dificuldade | F10: Config",
+				24, 336, 9, kMuted);
 		}
 		else if (Screen == AppScreen::CharacterSelect)
 		{
 			DrawRectangle(0, 0, RDA::kLogicalWidth, RDA::kLogicalHeight, Color{8, 12, 26, 255});
 			DrawText("SELECAO DE LUTADORES E ARENA", 172, 14, 18, kCyan);
-			if (bShowTouchOverlay) DrawText("< VOLTAR", 8, 14, 10, kWhite);
+			const bool backHover = Hover(8, 8, 84, 26);
+			DrawRectangle(8, 8, 84, 24, backHover ? Color{44, 62, 92, 245} : kPanel);
+			DrawRectangleLines(8, 8, 84, 24, backHover ? kYellow : kCyan);
+			DrawText("< VOLTAR", 20, 15, 10, backHover ? kYellow : kWhite);
 
 			for (int i = 0; i < RDA::kFighterCount; ++i)
 			{
@@ -1181,7 +1526,9 @@ int main(int argc, char** argv)
 				const FighterVisualBank& FVis = FighterVisuals[static_cast<size_t>(i)];
 				const int X = 26 + i * 98;
 				const int Y = 46;
-				DrawRectangle(X, Y, 90, 118, kPanel);
+				const bool isHover = (HoverPortraitIdx == i);
+				DrawRectangle(X, Y, 90, 118, isHover ? Color{24, 34, 62, 245} : kPanel);
+				DrawRectangle(X, Y + 86, 90, 2, RDACharacterFX::HexColor(FDef.accentColor, 0.85f));
 				if (FVis.portrait.id != 0)
 				{
 					DrawTexturePro(
@@ -1190,18 +1537,22 @@ int main(int argc, char** argv)
 						Rectangle{static_cast<float>(X + 5), static_cast<float>(Y + 5), 80.0f, 80.0f},
 						Vector2{0, 0}, 0.0f, WHITE);
 				}
-				DrawText(FDef.name, X + 6, Y + 90, 8, kWhite);
-				DrawText(TextFormat("HP %d", FDef.stats.maxHealth), X + 6, Y + 102, 8, kMuted);
+				DrawText(FDef.name, X + 6, Y + 92, 8, kWhite);
+				DrawText(TextFormat("HP %d", FDef.stats.maxHealth), X + 6, Y + 104, 8, kMuted);
 
+				if (isHover && SelectedP1 != i && SelectedP2 != i)
+					DrawRectangleLinesEx(Rectangle{static_cast<float>(X), static_cast<float>(Y), 90.0f, 118.0f}, 1.0f, kYellow);
 				if (SelectedP1 == i)
 				{
 					DrawRectangleLinesEx(Rectangle{static_cast<float>(X - 2), static_cast<float>(Y - 2), 94.0f, 122.0f}, 2.0f, kCyan);
-					DrawText("P1", X + 6, Y + 6, 10, kCyan);
+					DrawRectangle(X + 4, Y + 4, 20, 12, Color{5, 10, 22, 210});
+					DrawText("P1", X + 7, Y + 5, 10, kCyan);
 				}
 				if (SelectedP2 == i)
 				{
 					DrawRectangleLinesEx(Rectangle{static_cast<float>(X - 4), static_cast<float>(Y - 4), 98.0f, 126.0f}, 2.0f, kPink);
-					DrawText(SelectedMode == RDA::GameMode::VsCpu ? "CPU" : "P2", X + 62, Y + 6, 10, kPink);
+					DrawRectangle(X + 58, Y + 4, 28, 12, Color{5, 10, 22, 210});
+					DrawText(SelectedMode == RDA::GameMode::VsCpu ? "CPU" : "P2", X + 62, Y + 5, 10, kPink);
 				}
 			}
 
@@ -1209,56 +1560,75 @@ int main(int argc, char** argv)
 			const RDA::FighterDef& F1 = RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP1));
 			const RDA::FighterDef& F2 = RDA::GetFighterDef(static_cast<RDA::FighterId>(SelectedP2));
 			DrawRectangle(26, 174, 286, 76, kPanel);
-			DrawRectangleLinesEx(Rectangle{26, 174, 286, 76}, 1.0f, kCyan);
+			DrawRectangleLinesEx(Rectangle{26, 174, 286, 76}, SelectStep == 0 ? 2.0f : 1.0f, kCyan);
 			DrawText(TextFormat("P1: %s (%s)", F1.name, F1.archetype), 34, 182, 10, kCyan);
 			DrawText(TextFormat("Especiais: %s | %s", F1.special1.label, F1.special2.label), 34, 198, 8, kWhite);
 			DrawText(TextFormat("Super (50 barra): %s", F1.superMove.label), 34, 212, 8, kYellow);
 			DrawText(SLTPrefs::Mobile?"Agarrar: toque AG | Super: toque SUP":"Agarrar e Super: veja suas teclas em Configuracoes", 34, 226, 8, kGreen);
 
 			DrawRectangle(328, 174, 286, 76, kPanel);
-			DrawRectangleLinesEx(Rectangle{328, 174, 286, 76}, 1.0f, kPink);
+			DrawRectangleLinesEx(Rectangle{328, 174, 286, 76}, SelectStep == 1 ? 2.0f : 1.0f, kPink);
 			DrawText(TextFormat("%s: %s (%s)", SelectedMode == RDA::GameMode::VsCpu ? "CPU" : "P2", F2.name, F2.archetype), 336, 182, 10, kPink);
 			DrawText(TextFormat("Especiais: %s | %s", F2.special1.label, F2.special2.label), 336, 198, 8, kWhite);
 			DrawText(TextFormat("Super (50 barra): %s", F2.superMove.label), 336, 212, 8, kYellow);
 			DrawText("Agarrao Universal: J+K / I", 336, 226, 8, kGreen);
 
-			// Arena selector
+			// Arena selector with stage background previews
 			DrawText("ARENA (PALCO COM FINALIZACAO PROPRIA):", 26, 260, 10, kYellow);
 			for (int s = 0; s < RDA::kStageCount; ++s)
 			{
 				const RDA::StageDef& SDef = RDA::GetStageDef(static_cast<RDA::StageId>(s));
+				const StageVisualBank& SVis = StageVisuals[static_cast<size_t>(s)];
 				const int Sx = 26 + s * 198;
 				const int Sy = 276;
-				const bool bStageSel = SelectedStage == s;
+				const bool bStageSel = (SelectedStage == s);
+				const bool bStageHover = (HoverStageIdx == s);
 				DrawRectangle(Sx, Sy, 190, 48, kPanel);
+				if (SVis.background.id != 0)
+				{
+					DrawTexturePro(SVis.background,
+						Rectangle{0, static_cast<float>(SVis.background.height) * 0.2f, static_cast<float>(SVis.background.width), static_cast<float>(SVis.background.height) * 0.6f},
+						Rectangle{static_cast<float>(Sx + 1), static_cast<float>(Sy + 1), 188.0f, 46.0f},
+						Vector2{0, 0}, 0.0f, Color{255, 255, 255, static_cast<unsigned char>(bStageSel ? 150 : 95)});
+					DrawRectangle(Sx + 1, Sy + 1, 188, 46, Color{8, 12, 26, static_cast<unsigned char>(bStageSel ? 120 : 160)});
+				}
 				DrawRectangleLinesEx(
 					Rectangle{static_cast<float>(Sx), static_cast<float>(Sy), 190.0f, 48.0f},
 					bStageSel ? 2.0f : 1.0f,
-					bStageSel ? kYellow : kMuted);
+					bStageSel ? kYellow : (bStageHover ? kCyan : kMuted));
 				DrawText(SDef.name, Sx + 8, Sy + 8, 10, bStageSel ? kYellow : kWhite);
-				DrawText(TextSubtext(SDef.subtitle,0,27), Sx + 8, Sy + 24, 8, kMuted);
+				DrawText(TextSubtext(SDef.subtitle,0,27), Sx + 8, Sy + 24, 8, Color{210, 220, 238, 255});
 			}
 
-			const char* StepHint = SelectStep == 0 ? "PASSO 1/3: Escolha o Lutador P1 (A/D + ENTER/F)" :
-				(SelectStep == 1 ? "PASSO 2/3: Escolha o Adversario (A/D + ENTER/F)" :
-					"PASSO 3/3: Escolha a Arena (A/D + ENTER/F para iniciar a luta)");
-			DrawText(StepHint, 26, 336, 10, kGreen);
+			const char* StepHint = SelectStep == 0 ? "PASSO 1/3: Escolha o Lutador P1 (Clique/Toque ou Setas + Enter)" :
+				(SelectStep == 1 ? "PASSO 2/3: Escolha o Adversario (Clique/Toque ou Setas + Enter)" :
+					"PASSO 3/3: Escolha a Arena para iniciar a luta (Esc/Dir: Voltar)");
+			DrawText(StepHint, 26, 336, 9, kGreen);
 		}
 		else if (Screen == AppScreen::Match && World)
 		{
 			const RDA::WorldSnapshot Snap = World->Snapshot();
-			StageRenderer.decorativeEffects=Settings.value.particles;
-            StageRenderer.Update(static_cast<float>(FrameSeconds),Snap);
+			const int RenderScale = Settings.RenderScale();
+			auto GetTimers = [&](int idx) {
+				const auto& rf = World->fighters[static_cast<size_t>(idx)];
+				return RDACharacterFX::FighterStatusTimers{
+					rf.passiveFrames, rf.offensiveDebuffFrames, rf.damageReductionFrames,
+					rf.armorHits, rf.parryFrames, rf.freezeFrames, rf.hitStopFrames
+				};
+			};
+			StageRenderer.Update(static_cast<float>(FrameSeconds), Snap);
+			CombatFX.Update(static_cast<float>(FrameSeconds), Snap, Settings.value.particles, Settings.value.trails, Settings.value.postFx, Settings.value.quality);
 			StageRenderer.DrawBack(Snap);
 			const bool VictimInStage = RDAStageVisuals::StageRenderer::VictimInStageLayer(Snap) && Snap.finisherWinner >= 0;
 			if (VictimInStage)
 			{
-				const auto& Victim = Snap.fighters[static_cast<size_t>(1-Snap.finisherWinner)];
-				DrawFighterOnStage(FighterVisuals[static_cast<size_t>(Victim.id)],RDA::GetFighterDef(Victim.id),Victim,Snap.debugBoxes);
+				const int VIdx = 1 - Snap.finisherWinner;
+				const auto& Victim = Snap.fighters[static_cast<size_t>(VIdx)];
+				DrawFighterOnStage(VIdx, FighterVisuals[static_cast<size_t>(Victim.id)], RDA::GetFighterDef(Victim.id), Victim, GetTimers(VIdx), Snap.stage, CombatFX, Snap.frame, RenderScale, Settings.value, Snap.debugBoxes);
 			}
 			StageRenderer.DrawFront(Snap);
 
-			// Draw fighters
+			// Draw fighters with upgraded lighting, shadows, reflections, afterimages, and status FX
 			const bool ReverseDraw = Snap.fighters[0].victimInFront || (Snap.fighters[1].state == RDA::FighterState::GrabbedFront && !Snap.fighters[1].victimInFront) || (Snap.fighters[1].state == RDA::FighterState::GrabbedLifted && !Snap.fighters[1].victimInFront);
 			for (int DrawIndex = 0; DrawIndex < 2; ++DrawIndex)
 			{
@@ -1267,14 +1637,16 @@ int main(int argc, char** argv)
 				const RDA::FighterSnapshot& FSnap = Snap.fighters[static_cast<size_t>(i)];
 				const RDA::FighterDef& FDef = RDA::GetFighterDef(FSnap.id);
 				const FighterVisualBank& FBank = FighterVisuals[static_cast<size_t>(FSnap.id)];
-				DrawFighterOnStage(FBank, FDef, FSnap, Snap.debugBoxes);
+				DrawFighterOnStage(i, FBank, FDef, FSnap, GetTimers(i), Snap.stage, CombatFX, Snap.frame, RenderScale, Settings.value, Snap.debugBoxes);
 			}
 
-			// Draw active projectiles
+			// Draw active projectiles with energy glow
 			for (const RDA::ProjectileSnapshot& Proj : Snap.projectiles)
 			{
 				const auto& Owner = Snap.fighters[static_cast<size_t>(Proj.ownerIndex)];
+				const auto& OwnerDef = RDA::GetFighterDef(Owner.id);
 				const auto& Bank = FighterVisuals[static_cast<size_t>(Owner.id)];
+				RDACharacterFX::CombatFXSystem::DrawProjectileGlow(Proj, RDACharacterFX::HexColor(OwnerDef.accentColor), Settings.value.quality, Settings.value.lighting);
 				bool Drawn = false;
 				for (const auto& Entry : Bank.effects) if (std::strcmp(Entry.first.usage,"projectile")==0 && std::strcmp(Entry.first.move,Proj.sourceMoveId)==0 && Entry.second.id)
 				{
@@ -1292,19 +1664,26 @@ int main(int argc, char** argv)
 				}
 			}
 
+			CombatFX.DrawCombatSparksAndDust(Settings.value.quality, Settings.value.particles, Settings.value.trails, Settings.value.postFx);
 			StageRenderer.DrawOverlay(Snap);
-			// Top HUD
+			StageRenderer.DrawStagePostFX(Snap);
+
+			// Top HUD (preserving exact cyan/pink health bar regions for QA assertions)
 			DrawRectangle(0, 0, RDA::kLogicalWidth, 54, kPanel);
-			DrawLine(0, 54, RDA::kLogicalWidth, 54, Color{41, 217, 255, 95});
+			DrawLine(0, 54, RDA::kLogicalWidth, 54, Color{41, 217, 255, 110});
 
 			const auto& F1 = Snap.fighters[0];
 			const auto& F2 = Snap.fighters[1];
 			const float R1 = F1.maxHealth > 0 ? static_cast<float>(F1.health) / static_cast<float>(F1.maxHealth) : 0.0f;
 			const float R2 = F2.maxHealth > 0 ? static_cast<float>(F2.health) / static_cast<float>(F2.maxHealth) : 0.0f;
+			HealthTrail[0] = (HealthTrail[0] > R1) ? std::max(R1, HealthTrail[0] - static_cast<float>(FrameSeconds) * 0.45f) : R1;
+			HealthTrail[1] = (HealthTrail[1] > R2) ? std::max(R2, HealthTrail[1] - static_cast<float>(FrameSeconds) * 0.45f) : R2;
 
 			DrawText(F1.name, 20, 6, 10, kCyan);
 			DrawRectangle(20, 20, 230, 11, Color{24, 32, 52, 255});
+			if (HealthTrail[0] > R1) DrawRectangle(20, 20, static_cast<int>(230.0f * HealthTrail[0]), 11, Color{255, 196, 80, 215});
 			DrawRectangle(20, 20, static_cast<int>(230.0f * R1), 11, R1 < 0.25f ? kDanger : kCyan);
+			if (R1 > 0.0f) DrawRectangle(20, 20, static_cast<int>(230.0f * R1), 1, Color{190, 245, 255, 180});
 			DrawRectangleLines(20, 20, 230, 11, kWhite);
 			DrawRectangle(20, 35, 150, 5, Color{20, 26, 42, 255});
 			DrawRectangle(20, 35, static_cast<int>(1.5f * F1.meter), 5, F1.meter >= 50 ? kYellow : kGreen);
@@ -1312,8 +1691,13 @@ int main(int argc, char** argv)
 			const int Name2W = MeasureText(F2.name, 10);
 			DrawText(F2.name, RDA::kLogicalWidth - 20 - Name2W, 6, 10, kPink);
 			DrawRectangle(RDA::kLogicalWidth - 250, 20, 230, 11, Color{24, 32, 52, 255});
+			if (HealthTrail[1] > R2) {
+				const int T2 = static_cast<int>(230.0f * HealthTrail[1]);
+				DrawRectangle(RDA::kLogicalWidth - 20 - T2, 20, T2, 11, Color{255, 196, 80, 215});
+			}
 			const int W2 = static_cast<int>(230.0f * R2);
 			DrawRectangle(RDA::kLogicalWidth - 20 - W2, 20, W2, 11, R2 < 0.25f ? kDanger : kPink);
+			if (R2 > 0.0f) DrawRectangle(RDA::kLogicalWidth - 20 - W2, 20, W2, 1, Color{255, 185, 205, 180});
 			DrawRectangleLines(RDA::kLogicalWidth - 250, 20, 230, 11, kWhite);
 			DrawRectangle(RDA::kLogicalWidth - 170, 35, 150, 5, Color{20, 26, 42, 255});
 			const int M2 = static_cast<int>(1.5f * F2.meter);
@@ -1359,9 +1743,9 @@ int main(int argc, char** argv)
 			}
 
             if(SelectedMode==RDA::GameMode::Training) {
-                DrawRectangle(180,87,85,23,kPanel);DrawText("CAIXAS",192,94,9,kCyan);
-                DrawRectangle(270,87,85,23,kPanel);DrawText("RESET",285,94,9,kWhite);
-                DrawRectangle(360,87,90,23,kPanel);DrawText("CPU ON/OFF",367,94,8,kYellow);
+                DrawRectangle(180,87,85,23,kPanel);DrawRectangleLines(180,87,85,23,kCyan);DrawText("CAIXAS",192,94,9,kCyan);
+                DrawRectangle(270,87,85,23,kPanel);DrawRectangleLines(270,87,85,23,kMuted);DrawText("RESET",285,94,9,kWhite);
+                DrawRectangle(360,87,90,23,kPanel);DrawRectangleLines(360,87,90,23,kYellow);DrawText("CPU ON/OFF",367,94,8,kYellow);
             }
 			std::string DisplayBanner = Snap.banner ? Snap.banner : "";
 			if (Snap.phase==RDA::CombatPhase::Intro) DisplayBanner=Snap.phaseFrame<60 ? "ROUND "+std::to_string(Snap.round) : "FIGHT";
@@ -1380,28 +1764,53 @@ int main(int argc, char** argv)
 				DrawRectangleLines((RDA::kLogicalWidth - BW) / 2 - 14, Y, BW + 28, 34, kYellow);
 				DrawText(DisplayBanner.c_str(), (RDA::kLogicalWidth - BW) / 2, Y+8, 18, kYellow);
 			}
-			if(Snap.phase==RDA::CombatPhase::MatchOver) DrawText("LEVE / CONFIRMAR: REVANCHE | PAUSA: MENU",182,342,8,kWhite);
+			if (Snap.phase == RDA::CombatPhase::MatchOver && !Snap.paused)
+			{
+				const char* OverBtns[] = {"REVANCHE", "LUTADORES", "MENU"};
+				for (int i = 0; i < 3; ++i)
+				{
+					const int bx = 110 + i * 144;
+					const bool sel = (MatchOverCursor == i);
+					DrawRectangle(bx, 318, 132, 26, sel ? Color{40, 64, 96, 245} : kPanel);
+					DrawRectangleLines(bx, 318, 132, 26, sel ? kYellow : kCyan);
+					const int tw = MeasureText(OverBtns[i], 10);
+					DrawText(OverBtns[i], bx + (132 - tw) / 2, 326, 10, sel ? kYellow : kWhite);
+				}
+			}
 
 			if (Snap.paused)
 			{
-				DrawRectangle(140, 88, 360, 190, Color{8, 12, 26, 240});
+				// Exact outer rect {140, 88, 360, 190} with 2px kCyan border preserved for Android QA assert_pause
+				DrawRectangle(140, 88, 360, 190, Color{8, 12, 26, 244});
 				DrawRectangleLinesEx(Rectangle{140, 88, 360, 190}, 2.0f, kCyan);
-				DrawText("JOGO PAUSADO", 252, 98, 16, kYellow);
+				DrawText("JOGO PAUSADO", 252, 97, 16, kYellow);
 				if (!bShowMoveList)
 				{
-					DrawText("CONTINUAR A LUTA", 164, 128, 10, kWhite);
-					DrawText("LISTA DE GOLPES", 164, 148, 10, kCyan);
-					DrawText("ALTERNAR CAIXAS DE COLISAO", 164, 168, 10, kWhite);
-					DrawText("CONFIGURACOES: TELA, AUDIO E CONTROLES",164,188,10,kWhite);
-					DrawText("ESCOLHER LUTADORES E ARENA", 164, 208, 10, kYellow);
-					DrawText("VOLTAR AO MENU PRINCIPAL", 164, 228, 10, kPink);
+					const char* PauseLabels[] = {
+						"CONTINUAR A LUTA",
+						"LISTA DE GOLPES",
+						Snap.debugBoxes ? "CAIXAS DE COLISAO: LIGADO" : "CAIXAS DE COLISAO: DESLIGADO",
+						"CONFIGURACOES (GRAFICOS / CONTROLES)",
+						"ESCOLHER LUTADORES E ARENA",
+						"VOLTAR AO MENU PRINCIPAL"
+					};
+					const Color PauseColors[] = {kWhite, kCyan, kWhite, kGreen, kYellow, kPink};
+					for (int i = 0; i < 6; ++i)
+					{
+						const int ry = 120 + i * 25;
+						const bool sel = (PauseCursor == i);
+						DrawRectangle(154, ry, 332, 22, sel ? Color{40, 62, 92, 250} : Color{16, 24, 42, 220});
+						DrawRectangleLines(154, ry, 332, 22, sel ? kYellow : Color{60, 92, 128, 180});
+						if (sel) DrawRectangle(154, ry, 4, 22, kYellow);
+						DrawText(PauseLabels[i], 166, ry + 6, 10, sel ? kYellow : PauseColors[i]);
+					}
 				}
 				else
 				{
 					const RDA::FighterDef& P1Def = RDA::GetFighterDef(F1.id);
-					DrawText(TextFormat("LISTA DE GOLPES — %s", P1Def.name), 160, 122, 10, kCyan);
-					DrawText("LEVE / FORTE / DEFESA: botoes na tela ou seu controle",160,138,8,kWhite);
-					DrawText("AGARRAR: AG | SUPER: SUP | Veja suas teclas nas configuracoes",160,151,8,kGreen);
+					DrawText(TextFormat("LISTA DE GOLPES - %s", P1Def.name), 156, 120, 10, kCyan);
+					DrawText("LEVE / FORTE / DEFESA: botoes na tela ou seu controle", 156, 136, 8, kWhite);
+					DrawText("AGARRAR: AG | SUPER: SUP | Teclas em Configuracoes", 156, 148, 8, kGreen);
 					int Row=0;
 					for(const auto& Move:P1Def.canonicalMoves) if((Move.isSpecial || Move.isSuper) && Row<3)
 					{
@@ -1410,19 +1819,27 @@ int main(int argc, char** argv)
 						for(int D:Move.command.directions) if(D>=0 && D<7) Command+=Digits[D];
 						if(Command.empty()) Command="NEUTRO";
 						Command+=" + ESPECIAL";
-						DrawText(TextFormat("%s%s",Move.label,Move.isSuper?" [50 BARRA]":""),160,168+Row*24,8,Move.isSuper?kPink:kYellow);
-						DrawText(Command.c_str(),160,179+Row*24,8,kWhite); ++Row;
+						DrawText(TextFormat("%s%s",Move.label,Move.isSuper?" [50 BARRA]":""),156,164+Row*23,8,Move.isSuper?kPink:kYellow);
+						DrawText(Command.c_str(),156,174+Row*23,8,kWhite); ++Row;
 					}
-					DrawText("236 = BAIXO > BAIXO+FRENTE > FRENTE | 214 = PARA TRAS",160,243,8,kMuted);
-					DrawText("FINALIZE: perto + AGARRAR | Toque na lista para voltar",160,256,8,kCyan);
+					DrawText("236 = BAIXO > BAIXO+FRENTE > FRENTE | 214 = PARA TRAS", 156, 236, 8, kMuted);
+					DrawRectangle(250, 250, 140, 20, Color{34, 54, 82, 245});
+					DrawRectangleLines(250, 250, 140, 20, kYellow);
+					DrawText("[ VOLTAR A PAUSA ]", 268, 256, 8, kYellow);
 				}
 			}
 
 			DrawTouchOverlay(bShowTouchOverlay, P1);
-			if (bShowTouchOverlay) { DrawRectangle(590,0,50,40,kPanel); DrawText("II",608,12,16,kWhite); }
+			if (bShowTouchOverlay) { DrawRectangle(590,0,50,40,kPanel); DrawRectangleLines(590,0,50,40,kCyan); DrawText("II",608,12,16,kWhite); }
 		}
 
-        if(Screen!=AppScreen::Match){DrawRectangle(548,326,88,30,kPanel);DrawText("CONFIGURAR",555,337,10,kCyan);}
+        if(Screen!=AppScreen::Match){
+            const bool cfgHover = Hover(548,326,88,30);
+            DrawRectangle(548,326,88,30,cfgHover?Color{36,58,88,245}:kPanel);
+            DrawRectangleLines(548,326,88,30,cfgHover?kYellow:kCyan);
+            DrawText("CONFIGURAR",555,337,10,cfgHover?kYellow:kCyan);
+        }
+        EndBlendMode();
         rlDrawRenderBatchActive();rlPopMatrix();
 		EndTextureMode();
 		const int FinisherFrame = !RenderSmokeDirectory.empty() && World ? World->Snapshot().visualFinisher.frame : -1;

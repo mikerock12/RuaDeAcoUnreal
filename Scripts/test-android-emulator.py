@@ -186,6 +186,8 @@ class AndroidQA:
         for tab in range(5):
             option(114 + 184 * tab, 108)
             self.capture(prefix + f"settings-{tab}")
+        action_confirmed(lambda: option(298, 108), r"SLT_SETTINGS_TAB: 1", "Select graphics settings")
+        action_confirmed(lambda: option(882, 185), r"SLT_PREFS_SAVED: .*quality=3", "Advance graphics preset to High")
         option(482, 108); option(684, 185)
         option(850, 108); option(882, 263); option(882, 341)
         option(666, 108); option(882, 263)
@@ -195,11 +197,11 @@ class AndroidQA:
         self.shell("am", "start", "-W", "-n", COMPONENT)
         self.wait_menu()
         log=self.adb("logcat","-d","-s","raylib:I","*:S").decode(errors="replace")
-        assert re.search(r"SLT_PREFS_LOADED: mobile=1 master=0.80 left=1 size=1.05 deadzone=0.245",log), "Preferences did not survive restart"
+        assert re.search(r"SLT_PREFS_LOADED: mobile=1 master=0.80 left=1 size=1.05 deadzone=0.245 quality=3",log), "Preferences did not survive restart"
         action_confirmed(lambda: self.tap(184,276), r"SLT_SETTINGS: opened mobile=1", "Reopen settings after restart")
         action_confirmed(lambda: option(850,108), r"SLT_SETTINGS_TAB: 4", "Select restored touch settings")
         self.capture(prefix + "settings-restored-custom")
-        action_confirmed(lambda: option(126,500), r"SLT_PREFS_SAVED: master=0\.85 left=0 size=1\.00 deadzone=0\.220", "Restore defaults before next display profile")
+        action_confirmed(lambda: option(126,500), r"SLT_PREFS_SAVED: master=0\.85 left=0 size=1\.00 deadzone=0\.220 quality=2", "Restore defaults before next display profile")
         action_confirmed(lambda: option(852,45), r"SLT_SETTINGS: saved quality=", "Close restored defaults")
 
     def online_check(self):
